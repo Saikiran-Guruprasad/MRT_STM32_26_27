@@ -149,6 +149,7 @@ int main(void)
   HAL_GPIO_WritePin(GPIOA,GPIO_PIN_8,GPIO_PIN_SET); //added thing along with gpio8
 
   HAL_Delay(1000);
+  CAN_ConfigFilters(); // accept only this node's IDs (kept for bus-off re-inits too)
   CAN_checker = CANSPI_Initialize();
   can_init_attempts++;
   HAL_Delay(1000);
@@ -230,6 +231,7 @@ int main(void)
   	  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_14, CAN_checker ? GPIO_PIN_SET : GPIO_PIN_RESET); // SPI_debug: high = MCP2515 verified and in normal mode
 
   	  CAN_ProcessRx();
+  	  CANSPI_TxService(); // heartbeat / sensor-check / limit-switch frames -> TXB2
 
   	  counter++;
   	  delay_us(100);
@@ -706,7 +708,10 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(GPIOA, DIR1_Pin|DIR2_Pin|GPIO_PIN_8, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, CAN_CS_Pin|IMU_RST_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, IMU_RST_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(CAN_CS_GPIO_Port, CAN_CS_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pins : PC13 SPI_debug_Pin I2C_debug_Pin */
   GPIO_InitStruct.Pin = GPIO_PIN_13|SPI_debug_Pin|I2C_debug_Pin;

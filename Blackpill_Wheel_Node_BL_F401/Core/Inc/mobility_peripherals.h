@@ -103,6 +103,7 @@ void CAN_Send_SensorCheck(void);
 void CAN_PWMInterrupt(void);
 void CAN_Heartbeat(void);
 void CAN_ProcessRx(void);
+void CAN_ConfigFilters(void);
 
 // motors / limit switches
 void motors_stop(void);

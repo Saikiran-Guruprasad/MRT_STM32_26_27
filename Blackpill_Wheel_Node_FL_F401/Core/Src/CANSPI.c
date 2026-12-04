@@ -36,6 +36,22 @@ id_reg_t idReg;
 /* frames thrown away because the RX buffer contents read over SPI were impossible */
 volatile uint32_t canspi_rx_corrupt_count = 0;
 
+/* Acceptance filter list set by CANSPI_SetRxFilters(). Kept here so every
+ * CANSPI_Initialize() (also the bus-off re-init) programs the same filters.
+ * rx_filter_count == 0 -> masks 0 -> accept every frame. */
+static uint16_t rx_filter_ids[CANSPI_MAX_RX_FILTERS];
+static uint8_t  rx_filter_count = 0;
+
+/* TXB2 event queue (see CANSPI_Transmit / CANSPI_TxService) */
+#define TX_EVENT_QUEUE_LEN 4u
+static uCAN_MSG txEventQueue[TX_EVENT_QUEUE_LEN];
+static uint8_t  txEventHead = 0, txEventCount = 0;
+static bool     txb2Busy = false;      /* an event frame was loaded into TXB2 */
+static uint32_t txb2LoadTick = 0;
+
+static void encodeStdFilter(uint16_t id, uint8_t reg[4]);
+static bool writeAndVerify(uint8_t startAddress, uint8_t reg[4]);
+
 /* Bit timing for 500 kbit/s. Set MCP2515_OSC_HZ to the crystal printed on the module.
  * (The common blue MCP2515 + TJA1050 modules carry an 8 MHz crystal.) */
 #ifndef MCP2515_OSC_HZ
@@ -72,59 +88,42 @@ void CANSPI_Sleep(void)
   MCP2515_SetSleepMode();
 }
 
+/* Set the standard IDs this node accepts (call before CANSPI_Initialize()).
+ * ids[0..1] go to RXB0 (RXF0/RXF1, checked first), ids[2..5] to RXB1 (RXF2..RXF5),
+ * so put the most important IDs (motor commands) first. */
+bool CANSPI_SetRxFilters(const uint16_t *ids, uint8_t count)
+{
+  if (count > CANSPI_MAX_RX_FILTERS || (count > 0 && ids == NULL))
+    return false;
+
+  for (uint8_t i = 0; i < count; i++)
+  {
+    if (ids[i] > 0x7FF)
+      return false;
+  }
+
+  for (uint8_t i = 0; i < count; i++)
+    rx_filter_ids[i] = ids[i];
+  rx_filter_count = count;
+
+  return true;
+}
+
 /* Initialize CAN */
 bool CANSPI_Initialize(void)
 {
-  RXF0 RXF0reg;
-  RXF1 RXF1reg;
-  RXF2 RXF2reg;
-  RXF3 RXF3reg;
-  RXF4 RXF4reg;
-  RXF5 RXF5reg;
-  RXM0 RXM0reg;
-  RXM1 RXM1reg;
+  /* filter register addresses in RXF0..RXF5 order (RXF0-1 -> RXB0, RXF2-5 -> RXB1) */
+  static const uint8_t filterAddr[CANSPI_MAX_RX_FILTERS] = {
+    MCP2515_RXF0SIDH, MCP2515_RXF1SIDH, MCP2515_RXF2SIDH,
+    MCP2515_RXF3SIDH, MCP2515_RXF4SIDH, MCP2515_RXF5SIDH
+  };
+  uint8_t maskReg[4];
+  uint8_t filterReg[4];
 
-  /* Intialize Rx Mask values */
-  RXM0reg.RXM0SIDH = 0x00;
-  RXM0reg.RXM0SIDL = 0x00;
-  RXM0reg.RXM0EID8 = 0x00;
-  RXM0reg.RXM0EID0 = 0x00;
-
-  RXM1reg.RXM1SIDH = 0x00;
-  RXM1reg.RXM1SIDL = 0x00;
-  RXM1reg.RXM1EID8 = 0x00;
-  RXM1reg.RXM1EID0 = 0x00;
-
-  /* Intialize Rx Filter values */
-  RXF0reg.RXF0SIDH = 0x00;
-  RXF0reg.RXF0SIDL = 0x00;      //Starndard Filter
-  RXF0reg.RXF0EID8 = 0x00;
-  RXF0reg.RXF0EID0 = 0x00;
-
-  RXF1reg.RXF1SIDH = 0x00;
-  RXF1reg.RXF1SIDL = 0x08;      //Exntended Filter
-  RXF1reg.RXF1EID8 = 0x00;
-  RXF1reg.RXF1EID0 = 0x00;
-
-  RXF2reg.RXF2SIDH = 0x00;
-  RXF2reg.RXF2SIDL = 0x00;
-  RXF2reg.RXF2EID8 = 0x00;
-  RXF2reg.RXF2EID0 = 0x00;
-
-  RXF3reg.RXF3SIDH = 0x00;
-  RXF3reg.RXF3SIDL = 0x00;
-  RXF3reg.RXF3EID8 = 0x00;
-  RXF3reg.RXF3EID0 = 0x00;
-
-  RXF4reg.RXF4SIDH = 0x00;
-  RXF4reg.RXF4SIDL = 0x00;
-  RXF4reg.RXF4EID8 = 0x00;
-  RXF4reg.RXF4EID0 = 0x00;
-
-  RXF5reg.RXF5SIDH = 0x00;
-  RXF5reg.RXF5SIDL = 0x08;
-  RXF5reg.RXF5EID8 = 0x00;
-  RXF5reg.RXF5EID0 = 0x00;
+  /* the reset below empties the chip's TX buffers, so forget queued/pending event frames */
+  txEventHead = 0;
+  txEventCount = 0;
+  txb2Busy = false;
 
   /* Intialize MCP2515, check SPI */
   if(!MCP2515_Initialize())
@@ -138,19 +137,58 @@ bool CANSPI_Initialize(void)
     return false;
   }
 
-  /* Configure filter & mask */
-  MCP2515_WriteByteSequence(MCP2515_RXM0SIDH, MCP2515_RXM0EID0, &(RXM0reg.RXM0SIDH));
-  MCP2515_WriteByteSequence(MCP2515_RXM1SIDH, MCP2515_RXM1EID0, &(RXM1reg.RXM1SIDH));
-  MCP2515_WriteByteSequence(MCP2515_RXF0SIDH, MCP2515_RXF0EID0, &(RXF0reg.RXF0SIDH));
-  MCP2515_WriteByteSequence(MCP2515_RXF1SIDH, MCP2515_RXF1EID0, &(RXF1reg.RXF1SIDH));
-  MCP2515_WriteByteSequence(MCP2515_RXF2SIDH, MCP2515_RXF2EID0, &(RXF2reg.RXF2SIDH));
-  MCP2515_WriteByteSequence(MCP2515_RXF3SIDH, MCP2515_RXF3EID0, &(RXF3reg.RXF3SIDH));
-  MCP2515_WriteByteSequence(MCP2515_RXF4SIDH, MCP2515_RXF4EID0, &(RXF4reg.RXF4SIDH));
-  MCP2515_WriteByteSequence(MCP2515_RXF5SIDH, MCP2515_RXF5EID0, &(RXF5reg.RXF5SIDH));
+  /* Configure masks & filters (only writable in configuration mode, which we are in).
+   * Mask bit 1 = compare, 0 = don't care.
+   *  - filters on: RXM0 = RXM1 = all 11 SID bits. The mask EID bytes stay 0: for
+   *    standard frames the MCP2515 would otherwise also compare data bytes 0/1.
+   *  - no filter list: masks 0 -> every frame accepted (sniffer / tester behaviour). */
+  if (rx_filter_count > 0)
+  {
+    maskReg[0] = 0xFF;  /* SID10..SID3 */
+    maskReg[1] = 0xE0;  /* SID2..SID0 */
+  }
+  else
+  {
+    maskReg[0] = 0x00;
+    maskReg[1] = 0x00;
+  }
+  maskReg[2] = 0x00;
+  maskReg[3] = 0x00;
 
-  /* Accept All (Standard + Extended) */
-  MCP2515_WriteByte(MCP2515_RXB0CTRL, 0x04);    //Enable BUKT, Accept Filter 0
-  MCP2515_WriteByte(MCP2515_RXB1CTRL, 0x01);    //Accept Filter 1
+  if (!writeAndVerify(MCP2515_RXM0SIDH, maskReg) ||
+      !writeAndVerify(MCP2515_RXM1SIDH, maskReg))
+  {
+    mcp2515_init_stage = MCP2515_INIT_FAIL_FILTER_READBACK;
+    return false;
+  }
+
+  /* Filters are standard-only (EXIDE = 0), so extended frames are always rejected.
+   * Unused slots repeat the last ID in the list: a slot left at 0x000 under a full
+   * mask would accept ID 0x000. */
+  for (uint8_t i = 0; i < CANSPI_MAX_RX_FILTERS; i++)
+  {
+    uint16_t id = 0;
+    if (rx_filter_count > 0)
+      id = rx_filter_ids[(i < rx_filter_count) ? i : (rx_filter_count - 1)];
+
+    encodeStdFilter(id, filterReg);
+    if (!writeAndVerify(filterAddr[i], filterReg))
+    {
+      mcp2515_init_stage = MCP2515_INIT_FAIL_FILTER_READBACK;
+      return false;
+    }
+  }
+
+  /* RXM<6:5> = 00: receive only frames that pass the filters.
+   * RXB0: BUKT = 1, a frame accepted by RXF0/1 rolls over into RXB1 if RXB0 is still full. */
+  MCP2515_WriteByte(MCP2515_RXB0CTRL, 0x04);
+  MCP2515_WriteByte(MCP2515_RXB1CTRL, 0x00);
+
+  /* TX priority inside the chip (TXP<1:0>, 3 = highest): events in TXB2 go first,
+   * then periodic frame A (TXB0), then B (TXB1). Between nodes the CAN ID decides. */
+  MCP2515_WriteByte(MCP2515_TXB2CTRL, 0x03);
+  MCP2515_WriteByte(MCP2515_TXB0CTRL, 0x02);
+  MCP2515_WriteByte(MCP2515_TXB1CTRL, 0x01);
 
   /* 500 kbit/s, values depend on the crystal (see CAN_CNFx above) */
   MCP2515_WriteByte(MCP2515_CNF1, CAN_CNF1);
@@ -177,52 +215,117 @@ bool CANSPI_Initialize(void)
   return true;
 }
 
-/* Transmit CAN message */
-uint8_t CANSPI_Transmit(uCAN_MSG *tempCanMsg)
+/* ---- Transmit ----------------------------------------------------------------
+ * Fixed buffer use, so frame order and latency don't depend on which buffer is free:
+ *   TXB0, TXB1 : mailboxes for periodic frames (CANSPI_TransmitMailbox). A frame still
+ *                pending (e.g. nobody ACKs) is aborted and replaced by the newer one.
+ *   TXB2       : event frames (heartbeat replies, sensor checks, limit switches),
+ *                fed in order from a small queue (CANSPI_Transmit + CANSPI_TxService).
+ * TX priority inside the MCP2515 (TXP, set in CANSPI_Initialize): TXB2 > TXB0 > TXB1. */
+
+#define TXBCTRL_TXREQ           0x08
+#define TX_ABORT_WAIT_MS        2u    /* a frame already on the wire finishes in < 0.3 ms at 500 kbit/s */
+#define TX_EVENT_TIMEOUT_MS     100u  /* an event frame pending this long (no ACK) is dropped */
+
+volatile uint32_t canspi_tx_replaced = 0;     /* stale periodic frames replaced in TXB0/TXB1 */
+volatile uint32_t canspi_tx_event_drops = 0;  /* event frames lost: queue full or never ACKed */
+
+static const uint8_t txbCtrlAddr[3] = { MCP2515_TXB0CTRL, MCP2515_TXB1CTRL, MCP2515_TXB2CTRL };
+static const uint8_t txbLoadCmd[3]  = { MCP2515_LOAD_TXB0SIDH, MCP2515_LOAD_TXB1SIDH, MCP2515_LOAD_TXB2SIDH };
+static const uint8_t txbRtsCmd[3]   = { MCP2515_RTS_TX0, MCP2515_RTS_TX1, MCP2515_RTS_TX2 };
+
+static bool txbPending(uint8_t txb)
 {
-  uint8_t returnValue = 0;
+  return (MCP2515_ReadByte(txbCtrlAddr[txb]) & TXBCTRL_TXREQ) != 0;
+}
+
+/* clear TXREQ and wait until the chip has let go of the buffer */
+static bool txbAbort(uint8_t txb)
+{
+  uint32_t start = HAL_GetTick();
+
+  MCP2515_BitModify(txbCtrlAddr[txb], TXBCTRL_TXREQ, 0x00);
+  while (txbPending(txb))
+  {
+    if (HAL_GetTick() - start > TX_ABORT_WAIT_MS)
+      return false;
+  }
+  return true;
+}
+
+/* load a frame into a free buffer and request transmission */
+static void txbLoad(uint8_t txb, uCAN_MSG *msg)
+{
+  uint8_t dlc = (msg->frame.dlc > 8) ? 8 : msg->frame.dlc;  /* never clock out more than data0..7 */
 
   idReg.tempSIDH = 0;
   idReg.tempSIDL = 0;
   idReg.tempEID8 = 0;
   idReg.tempEID0 = 0;
+  convertCANid2Reg(msg->frame.id, msg->frame.idType, &idReg);
 
-  ctrlStatus.ctrl_status = MCP2515_ReadStatus();
+  MCP2515_LoadTxSequence(txbLoadCmd[txb], &(idReg.tempSIDH), dlc, &(msg->frame.data0));
+  MCP2515_RequestToSend(txbRtsCmd[txb]);
+}
 
-  /* Finding empty buffer */
-  if (ctrlStatus.TXB0REQ != 1)
+/* Periodic frame through its own buffer (CANSPI_TXB0 / CANSPI_TXB1). Returns 1 if loaded. */
+uint8_t CANSPI_TransmitMailbox(uint8_t txb, uCAN_MSG *tempCanMsg)
+{
+  if (txb > CANSPI_TXB1)
+    return 0;
+
+  if (txbPending(txb))
   {
-    /* convert CAN ID for register */
-    convertCANid2Reg(tempCanMsg->frame.id, tempCanMsg->frame.idType, &idReg);
-
-    /* Load data to Tx Buffer */
-    MCP2515_LoadTxSequence(MCP2515_LOAD_TXB0SIDH, &(idReg.tempSIDH), tempCanMsg->frame.dlc, &(tempCanMsg->frame.data0));
-
-    /* Request to transmit */
-    MCP2515_RequestToSend(MCP2515_RTS_TX0);
-
-    returnValue = 1;
-  }
-  else if (ctrlStatus.TXB1REQ != 1)
-  {
-    convertCANid2Reg(tempCanMsg->frame.id, tempCanMsg->frame.idType, &idReg);
-
-    MCP2515_LoadTxSequence(MCP2515_LOAD_TXB1SIDH, &(idReg.tempSIDH), tempCanMsg->frame.dlc, &(tempCanMsg->frame.data0));
-    MCP2515_RequestToSend(MCP2515_RTS_TX1);
-
-    returnValue = 1;
-  }
-  else if (ctrlStatus.TXB2REQ != 1)
-  {
-    convertCANid2Reg(tempCanMsg->frame.id, tempCanMsg->frame.idType, &idReg);
-
-    MCP2515_LoadTxSequence(MCP2515_LOAD_TXB2SIDH, &(idReg.tempSIDH), tempCanMsg->frame.dlc, &(tempCanMsg->frame.data0));
-    MCP2515_RequestToSend(MCP2515_RTS_TX2);
-
-    returnValue = 1;
+    canspi_tx_replaced++;
+    if (!txbAbort(txb))
+      return 0;
   }
 
-  return (returnValue);
+  txbLoad(txb, tempCanMsg);
+  return 1;
+}
+
+/* Event frame: queued and sent through TXB2 in order. Returns 0 if the queue is full. */
+uint8_t CANSPI_Transmit(uCAN_MSG *tempCanMsg)
+{
+  if (txEventCount >= TX_EVENT_QUEUE_LEN)
+  {
+    canspi_tx_event_drops++;
+    return 0;
+  }
+
+  txEventQueue[(txEventHead + txEventCount) % TX_EVENT_QUEUE_LEN] = *tempCanMsg;
+  txEventCount++;
+
+  CANSPI_TxService();  /* send right away if TXB2 is free */
+  return 1;
+}
+
+/* Call every main-loop pass: moves the next queued event frame into TXB2 once it is free. */
+void CANSPI_TxService(void)
+{
+  if (txb2Busy)
+  {
+    if (txbPending(2))
+    {
+      if (HAL_GetTick() - txb2LoadTick < TX_EVENT_TIMEOUT_MS)
+        return;
+      /* never ACKed: drop it so the queue keeps moving */
+      if (!txbAbort(2))
+        return;
+      canspi_tx_event_drops++;
+    }
+    txb2Busy = false;
+  }
+
+  if (txEventCount == 0)
+    return;
+
+  txbLoad(2, &txEventQueue[txEventHead]);
+  txb2Busy = true;
+  txb2LoadTick = HAL_GetTick();
+  txEventHead = (txEventHead + 1) % TX_EVENT_QUEUE_LEN;
+  txEventCount--;
 }
 
 /* Receive CAN message */
@@ -365,6 +468,29 @@ uint8_t CANSPI_isTxErrorPassive(void)
   }
 
   return (returnValue);
+}
+
+/* standard 11-bit ID -> RXFnSIDH/SIDL/EID8/EID0, EXIDE = 0 (match standard frames only) */
+static void encodeStdFilter(uint16_t id, uint8_t reg[4])
+{
+  reg[0] = (uint8_t)(id >> 3);            /* SID10..SID3 */
+  reg[1] = (uint8_t)((id & 0x07) << 5);   /* SID2..SID0, EXIDE = 0 */
+  reg[2] = 0x00;
+  reg[3] = 0x00;
+}
+
+/* write 4 mask/filter registers and read them back */
+static bool writeAndVerify(uint8_t startAddress, uint8_t reg[4])
+{
+  MCP2515_WriteByteSequence(startAddress, startAddress + 3, reg);
+
+  for (uint8_t i = 0; i < 4; i++)
+  {
+    if (MCP2515_ReadByte(startAddress + i) != reg[i])
+      return false;
+  }
+
+  return true;
 }
 
 /* convert register value to extended CAN ID */

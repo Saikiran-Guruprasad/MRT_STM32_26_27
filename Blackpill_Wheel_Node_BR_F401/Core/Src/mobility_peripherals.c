@@ -282,7 +282,7 @@ void CAN_Send_MotorFrame(void){
     tx_motor.frame.data6 = adc_buf[1] & 0xFF;
     tx_motor.frame.data7 = (adc_buf[1] >> 8) & 0xFF; //drive current
 
-    if (!CANSPI_Transmit(&tx_motor)) tx_drop_count++;
+    if (!CANSPI_TransmitMailbox(CANSPI_TXB0, &tx_motor)) tx_drop_count++;   // always TXB0
 
     tx_sensor.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
     tx_sensor.frame.id = sensor_msg;
@@ -293,7 +293,7 @@ void CAN_Send_MotorFrame(void){
 	tx_sensor.frame.data2 = angvel[0]; //LSB TO MSB
 	tx_sensor.frame.data3 = angvel[1];
 
-    if (!CANSPI_Transmit(&tx_sensor)) tx_drop_count++;
+    if (!CANSPI_TransmitMailbox(CANSPI_TXB1, &tx_sensor)) tx_drop_count++;  // always TXB1
 }
 
 void CAN_Send_SensorCheck(void){
@@ -387,6 +387,13 @@ void uart_dbg_boot(bool can_ok){
 	int n = snprintf(uart_dbg_buf, sizeof(uart_dbg_buf), "BOOT bno_ok=%u can_ok=%u\r\n",
 			bno_ok ? 1u : 0u, can_ok ? 1u : 0u);
 	if (n > 0) HAL_UART_Transmit(&huart1, (uint8_t *)uart_dbg_buf, n, 50); // blocking is fine at boot
+}
+
+// MCP2515 hardware acceptance filters: only the frames CAN_ProcessRx() handles reach
+// the RX buffers. Motor commands first (they get RXB0). Call before CANSPI_Initialize().
+void CAN_ConfigFilters(void){
+	const uint16_t ids[] = { exp_pwm_msg, dr_pwm_msg, heartbeat_msg, sensor_check_msg };
+	CANSPI_SetRxFilters(ids, sizeof(ids) / sizeof(ids[0]));
 }
 
 // handle one received CAN frame, if any
