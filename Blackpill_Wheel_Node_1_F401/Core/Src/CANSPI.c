@@ -42,12 +42,12 @@ volatile uint32_t canspi_rx_corrupt_count = 0;
 static uint16_t rx_filter_ids[CANSPI_MAX_RX_FILTERS];
 static uint8_t  rx_filter_count = 0;
 
-/* TXB2 event queue (see CANSPI_Transmit / CANSPI_TxService) */
+/* event queue, drained into TXB1 / TXB2 (see CANSPI_Transmit / CANSPI_TxService) */
 #define TX_EVENT_QUEUE_LEN 4u
 static uCAN_MSG txEventQueue[TX_EVENT_QUEUE_LEN];
 static uint8_t  txEventHead = 0, txEventCount = 0;
-static bool     txb2Busy = false;      /* an event frame was loaded into TXB2 */
-static uint32_t txb2LoadTick = 0;
+static bool     txbBusy[3] = { false, false, false }; /* [1], [2]: an event frame was loaded there */
+static uint32_t txbLoadTick[3] = { 0, 0, 0 };
 
 static void encodeStdFilter(uint16_t id, uint8_t reg[4]);
 static bool writeAndVerify(uint8_t startAddress, uint8_t reg[4]);
@@ -123,7 +123,8 @@ bool CANSPI_Initialize(void)
   /* the reset below empties the chip's TX buffers, so forget queued/pending event frames */
   txEventHead = 0;
   txEventCount = 0;
-  txb2Busy = false;
+  txbBusy[1] = false;
+  txbBusy[2] = false;
 
   /* Intialize MCP2515, check SPI */
   if(!MCP2515_Initialize())
@@ -184,11 +185,11 @@ bool CANSPI_Initialize(void)
   MCP2515_WriteByte(MCP2515_RXB0CTRL, 0x04);
   MCP2515_WriteByte(MCP2515_RXB1CTRL, 0x00);
 
-  /* TX priority inside the chip (TXP<1:0>, 3 = highest): events in TXB2 go first,
-   * then periodic frame A (TXB0), then B (TXB1). Between nodes the CAN ID decides. */
+  /* TX priority inside the chip (TXP<1:0>, 3 = highest): event frames (TXB1, TXB2) go before
+   * the periodic frame (TXB0). Between nodes the CAN ID decides. */
+  MCP2515_WriteByte(MCP2515_TXB1CTRL, 0x03);
   MCP2515_WriteByte(MCP2515_TXB2CTRL, 0x03);
   MCP2515_WriteByte(MCP2515_TXB0CTRL, 0x02);
-  MCP2515_WriteByte(MCP2515_TXB1CTRL, 0x01);
 
   /* 500 kbit/s, values depend on the crystal (see CAN_CNFx above) */
   MCP2515_WriteByte(MCP2515_CNF1, CAN_CNF1);
@@ -216,18 +217,18 @@ bool CANSPI_Initialize(void)
 }
 
 /* ---- Transmit ----------------------------------------------------------------
- * Fixed buffer use, so frame order and latency don't depend on which buffer is free:
- *   TXB0, TXB1 : mailboxes for periodic frames (CANSPI_TransmitMailbox). A frame still
+ *   TXB0       : reserved mailbox for the periodic frame (CANSPI_TransmitMailbox). A frame still
  *                pending (e.g. nobody ACKs) is aborted and replaced by the newer one.
- *   TXB2       : event frames (heartbeat replies, sensor checks, limit switches),
- *                fed in order from a small queue (CANSPI_Transmit + CANSPI_TxService).
- * TX priority inside the MCP2515 (TXP, set in CANSPI_Initialize): TXB2 > TXB0 > TXB1. */
+ *   TXB1, TXB2 : event frames (heartbeat replies, sensor checks, limit switches) from a small
+ *                queue (CANSPI_Transmit + CANSPI_TxService), loaded into whichever is free.
+ *                With both in flight two events may leave out of queue order (they're independent).
+ * TX priority inside the MCP2515 (TXP, set in CANSPI_Initialize): TXB1 = TXB2 > TXB0. */
 
 #define TXBCTRL_TXREQ           0x08
 #define TX_ABORT_WAIT_MS        2u    /* a frame already on the wire finishes in < 0.3 ms at 500 kbit/s */
 #define TX_EVENT_TIMEOUT_MS     100u  /* an event frame pending this long (no ACK) is dropped */
 
-volatile uint32_t canspi_tx_replaced = 0;     /* stale periodic frames replaced in TXB0/TXB1 */
+volatile uint32_t canspi_tx_replaced = 0;     /* stale periodic frames replaced in TXB0 */
 volatile uint32_t canspi_tx_event_drops = 0;  /* event frames lost: queue full or never ACKed */
 
 static const uint8_t txbCtrlAddr[3] = { MCP2515_TXB0CTRL, MCP2515_TXB1CTRL, MCP2515_TXB2CTRL };
@@ -268,10 +269,10 @@ static void txbLoad(uint8_t txb, uCAN_MSG *msg)
   MCP2515_RequestToSend(txbRtsCmd[txb]);
 }
 
-/* Periodic frame through its own buffer (CANSPI_TXB0 / CANSPI_TXB1). Returns 1 if loaded. */
+/* Periodic frame through the reserved mailbox (CANSPI_TXB0 only). Returns 1 if loaded. */
 uint8_t CANSPI_TransmitMailbox(uint8_t txb, uCAN_MSG *tempCanMsg)
 {
-  if (txb > CANSPI_TXB1)
+  if (txb != CANSPI_TXB0)
     return 0;
 
   if (txbPending(txb))
@@ -285,7 +286,7 @@ uint8_t CANSPI_TransmitMailbox(uint8_t txb, uCAN_MSG *tempCanMsg)
   return 1;
 }
 
-/* Event frame: queued and sent through TXB2 in order. Returns 0 if the queue is full. */
+/* Event frame: queued and sent through TXB1 / TXB2. Returns 0 if the queue is full. */
 uint8_t CANSPI_Transmit(uCAN_MSG *tempCanMsg)
 {
   if (txEventCount >= TX_EVENT_QUEUE_LEN)
@@ -297,35 +298,39 @@ uint8_t CANSPI_Transmit(uCAN_MSG *tempCanMsg)
   txEventQueue[(txEventHead + txEventCount) % TX_EVENT_QUEUE_LEN] = *tempCanMsg;
   txEventCount++;
 
-  CANSPI_TxService();  /* send right away if TXB2 is free */
+  CANSPI_TxService();  /* send right away if TXB1 or TXB2 is free */
   return 1;
 }
 
-/* Call every main-loop pass: moves the next queued event frame into TXB2 once it is free. */
+/* Call every main-loop pass: frees TXB1 / TXB2 once their frame is sent (or dropped after
+ * TX_EVENT_TIMEOUT_MS without an ACK) and loads queued event frames into the free ones. */
 void CANSPI_TxService(void)
 {
-  if (txb2Busy)
+  for (uint8_t txb = 1; txb <= 2; txb++)
   {
-    if (txbPending(2))
+    if (txbBusy[txb])
     {
-      if (HAL_GetTick() - txb2LoadTick < TX_EVENT_TIMEOUT_MS)
-        return;
-      /* never ACKed: drop it so the queue keeps moving */
-      if (!txbAbort(2))
-        return;
-      canspi_tx_event_drops++;
+      if (txbPending(txb))
+      {
+        if (HAL_GetTick() - txbLoadTick[txb] < TX_EVENT_TIMEOUT_MS)
+          continue;
+        /* never ACKed: drop it so the queue keeps moving */
+        if (!txbAbort(txb))
+          continue;
+        canspi_tx_event_drops++;
+      }
+      txbBusy[txb] = false;
     }
-    txb2Busy = false;
+
+    if (txEventCount == 0)
+      continue;
+
+    txbLoad(txb, &txEventQueue[txEventHead]);
+    txbBusy[txb] = true;
+    txbLoadTick[txb] = HAL_GetTick();
+    txEventHead = (txEventHead + 1) % TX_EVENT_QUEUE_LEN;
+    txEventCount--;
   }
-
-  if (txEventCount == 0)
-    return;
-
-  txbLoad(2, &txEventQueue[txEventHead]);
-  txb2Busy = true;
-  txb2LoadTick = HAL_GetTick();
-  txEventHead = (txEventHead + 1) % TX_EVENT_QUEUE_LEN;
-  txEventCount--;
 }
 
 /* Receive CAN message */

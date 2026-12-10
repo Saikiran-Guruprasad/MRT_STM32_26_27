@@ -60,15 +60,14 @@ bool CANSPI_SetRxFilters(const uint16_t *ids, uint8_t count);
 bool CANSPI_Initialize(void);
 void CANSPI_Sleep(void);
 /* Transmit, with a fixed use of the 3 MCP2515 TX buffers:
- * CANSPI_TransmitMailbox(CANSPI_TXB0 / CANSPI_TXB1, msg): periodic frames, one per buffer.
- *   A frame still pending there is aborted and replaced, so the newest data goes out and a
- *   missing ACK can't block it. Returns 1 if loaded.
+ * CANSPI_TransmitMailbox(CANSPI_TXB0, msg): the periodic "latest value" frame (wheel nodes:
+ *   SENSORS). TXB0 is reserved for it. A frame still pending there is aborted and replaced,
+ *   so the newest data goes out and a missing ACK can't block it. Returns 1 if loaded.
  * CANSPI_Transmit(msg): event frames (heartbeat reply, sensor check, limit switch). Queued
- *   (4 deep) and sent in order through TXB2. Returns 0 if the queue is full.
- * CANSPI_TxService(): call once per main-loop pass, moves queued event frames into TXB2.
- * In-chip priority: TXB2 > TXB0 > TXB1. */
+ *   (4 deep) and sent through whichever of TXB1 / TXB2 is free. Returns 0 if the queue is full.
+ * CANSPI_TxService(): call once per main-loop pass, moves queued event frames into TXB1 / TXB2.
+ * In-chip priority: TXB1 = TXB2 > TXB0. */
 #define CANSPI_TXB0 0
-#define CANSPI_TXB1 1
 uint8_t CANSPI_TransmitMailbox(uint8_t txb, uCAN_MSG *tempCanMsg);
 uint8_t CANSPI_Transmit(uCAN_MSG *tempCanMsg);
 void CANSPI_TxService(void);

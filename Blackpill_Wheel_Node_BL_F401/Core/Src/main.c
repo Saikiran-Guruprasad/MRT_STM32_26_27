@@ -56,9 +56,10 @@ TIM_HandleTypeDef htim5;
 UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
-static uint32_t last_can_tx_tick = 0;
+static uint32_t last_sensors_tick = 0;
 static uint32_t last_bussoff_check_tick = 0;
 static volatile uint32_t counter = 0;
+volatile bool iwdg_reset_seen = false; // last reset came from the watchdog (Live Expressions)
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -130,13 +131,14 @@ int main(void)
 
   HAL_TIM_Base_Start(&htim1);
 
-  HAL_TIM_PWM_Start(&htim5, TIM_CHANNEL_3);
-  HAL_TIM_PWM_Start(&htim5, TIM_CHANNEL_4);
-
+  // DIR low and both compares 0 before the PWM outputs start
   HAL_GPIO_WritePin(GPIOA,GPIO_PIN_4,0);
   HAL_GPIO_WritePin(GPIOA,GPIO_PIN_5,0);
   __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, 0);
   __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_4, 0);
+
+  HAL_TIM_PWM_Start(&htim5, TIM_CHANNEL_3);
+  HAL_TIM_PWM_Start(&htim5, TIM_CHANNEL_4);
 
   HAL_TIM_Encoder_Start(&htim2, TIM_CHANNEL_ALL);
   HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL);
@@ -186,9 +188,19 @@ int main(void)
 //  HAL_Delay(1000);
 
   last_bussoff_check_tick = HAL_GetTick();
-  last_can_tx_tick = HAL_GetTick();
-  last_cmd_tick = HAL_GetTick();
+  last_sensors_tick = HAL_GetTick();
+  last_motors_tick = HAL_GetTick();
   i2c_seq_sync();
+  steer_init(); // steering angle filter: starts with the first AS5600 reading of the loop
+
+  // frames that arrived during the ~2.5 s of boot delays are stale: drop them, motors stay 0
+  // until the first MOTORS frame received from here on
+  CAN_FlushRx();
+
+  // watchdog last: the boot delays above (~2.5 s) would trip it. Fed once per loop pass.
+  iwdg_reset_seen = (RCC->CSR & RCC_CSR_IWDGRSTF) != 0;
+  RCC->CSR |= RCC_CSR_RMVF;
+  iwdg_start();
 
   /* USER CODE END 2 */
 
@@ -199,26 +211,32 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+      iwdg_feed();      // only here: a stuck loop resets the board (motors off after reset)
 
       i2c_poll();
+      steer_poll(); // filter predict + TIM3 quad update, once per ms
       uart_dbg_poll();
 
       if (HAL_GetTick() - last_bussoff_check_tick >= BUSOFF_CHECK_PERIOD_MS){
     	  last_bussoff_check_tick = HAL_GetTick();
     	  if (!CAN_checker || CANSPI_isBussOff()){
+    		  motors_stop(); // no commands can arrive while the MCP2515 is re-initialised
     		  CAN_checker = CANSPI_Initialize(); // also retries a failed boot-time init
     		  can_init_attempts++;
+    		  if (CAN_checker) CAN_FlushRx();
     	  }
       }
 
-      if (HAL_GetTick() - last_cmd_tick >= CMD_TTL_MS){
-    	  motors_stop(); // no PWM command for either motor -> stop both
+      // command timeout: one MOTORS frame carries both motors, so one timer stops both
+      if (HAL_GetTick() - last_motors_tick >= COMMAND_TIMEOUT_MS){
+    	  motors_stop();
+    	  motors_timed_out = true; // reported in heartbeat_reply state bit5
       }
 
-  	  if (HAL_GetTick() - last_can_tx_tick >= CAN_TX_PERIOD_MS){
-  		  last_can_tx_tick += CAN_TX_PERIOD_MS;
-  		  if (HAL_GetTick() - last_can_tx_tick >= CAN_TX_PERIOD_MS) last_can_tx_tick = HAL_GetTick(); // resync if we fell behind
-  		  CAN_Send_MotorFrame();
+  	  if (HAL_GetTick() - last_sensors_tick >= BOARD_PERIOD_MS){
+  		  last_sensors_tick += BOARD_PERIOD_MS;
+  		  if (HAL_GetTick() - last_sensors_tick >= BOARD_PERIOD_MS) last_sensors_tick = HAL_GetTick(); // resync if we fell behind
+  		  CAN_Send_Sensors(); // currents + drive velocity + steering angle -> TXB0 mailbox
   	  }
   	  if (counter==1000){
   		  HAL_GPIO_TogglePin(GPIOC,GPIO_PIN_13);
@@ -226,12 +244,13 @@ int main(void)
   	  }
 
   	  limit_poll();
+  	  steer_soft_limit_poll(); // +-STEER_SOFT_LIMIT_DEG from the calibrated front
 
-  	  HAL_GPIO_WritePin(I2C_debug_GPIO_Port, I2C_debug_Pin, bno_ok ? GPIO_PIN_SET : GPIO_PIN_RESET); // I2C_debug: high = BNO055 up and being read
+  	  HAL_GPIO_WritePin(I2C_debug_GPIO_Port, I2C_debug_Pin, i2c_sensors_ok() ? GPIO_PIN_SET : GPIO_PIN_RESET); // I2C_debug: high = BNO055 up + AS5600 answering with magnet
   	  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_14, CAN_checker ? GPIO_PIN_SET : GPIO_PIN_RESET); // SPI_debug: high = MCP2515 verified and in normal mode
 
   	  CAN_ProcessRx();
-  	  CANSPI_TxService(); // heartbeat / sensor-check / limit-switch frames -> TXB2
+  	  CANSPI_TxService(); // heartbeat / sensor-check / limit-switch frames -> TXB1/TXB2
 
   	  counter++;
   	  delay_us(100);
@@ -769,6 +788,7 @@ void Error_Handler(void)
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
+  motors_hard_off(); // the IWDG (if already started) then resets the board
   while (1)
   {
   }
