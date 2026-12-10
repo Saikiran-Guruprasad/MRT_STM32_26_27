@@ -29,26 +29,68 @@ extern SPI_HandleTypeDef        hspi2;
 #define MCP2515_CS_HIGH()   HAL_GPIO_WritePin(CAN_CS_GPIO_Port, CAN_CS_Pin, GPIO_PIN_SET)
 #define MCP2515_CS_LOW()    HAL_GPIO_WritePin(CAN_CS_GPIO_Port, CAN_CS_Pin, GPIO_PIN_RESET)
 
+#define MODE_CHANGE_TIMEOUT_MS  10u   /* a mode change waits for the current bus frame to finish */
+#define SELFTEST_ITERATIONS     64u
+
+/* diagnostics, readable from the debugger / printed by the sniffer */
+volatile uint32_t mcp2515_spi_hal_errors = 0;      /* HAL_SPI_* calls that did not return HAL_OK */
+volatile uint32_t mcp2515_selftest_mismatches = 0; /* register read-back mismatches in the last init */
+volatile uint8_t  mcp2515_init_stage = 0;          /* where the last MCP2515_Initialize() failed, see MCP2515.h */
+
 /* Prototypes */
 static void SPI_Tx(uint8_t data);
 static void SPI_TxBuffer(uint8_t *buffer, uint8_t length);
 static uint8_t SPI_Rx(void);
 static void SPI_RxBuffer(uint8_t *buffer, uint8_t length);
+static bool MCP2515_WaitMode(uint8_t mode);
 
-/* initialize MCP2515 */
+/* initialize MCP2515: reset the chip and prove that SPI really works.
+ * Leaves the MCP2515 in configuration mode on success. */
 bool MCP2515_Initialize(void)
 {
   MCP2515_CS_HIGH();
+  mcp2515_selftest_mismatches = 0;
 
-  uint8_t loop = 10;
+  mcp2515_init_stage = MCP2515_INIT_FAIL_SPI_PERIPH;
+  if (HAL_SPI_GetState(SPI_CAN) != HAL_SPI_STATE_READY)
+    return false;
+
+  /* software reset: all registers to default, chip enters configuration mode */
+  MCP2515_Reset();
+  HAL_Delay(5);
+
+  mcp2515_init_stage = MCP2515_INIT_FAIL_NO_CONFIG_MODE;
+  if (!MCP2515_WaitMode(MCP2515_MODE_CONFIG))
+    return false;
+
+  /* write/read-back test. CNF1 is only writable in configuration mode and is
+   * overwritten by CANSPI_Initialize() afterwards, so it is safe to scribble on.
+   * A floating/5V-level-problem MISO or a bad SCK/MOSI line shows up here. */
+  for (uint32_t i = 0; i < SELFTEST_ITERATIONS; i++) {
+    uint8_t pattern = (uint8_t)((i & 1u) ? (0xA5u ^ (uint8_t)(i * 37u)) : (0x5Au ^ (uint8_t)(i * 73u)));
+    MCP2515_WriteByte(MCP2515_CNF1, pattern);
+    if (MCP2515_ReadByte(MCP2515_CNF1) != pattern)
+      mcp2515_selftest_mismatches++;
+  }
+  MCP2515_WriteByte(MCP2515_CNF1, 0x00);
+
+  mcp2515_init_stage = MCP2515_INIT_FAIL_READBACK;
+  if (mcp2515_selftest_mismatches != 0)
+    return false;
+
+  mcp2515_init_stage = MCP2515_INIT_OK;
+  return true;
+}
+
+/* wait (up to MODE_CHANGE_TIMEOUT_MS) until CANSTAT.OPMOD reports the requested mode */
+static bool MCP2515_WaitMode(uint8_t mode)
+{
+  uint32_t start = HAL_GetTick();
 
   do {
-    /* check SPI Ready */
-    if(HAL_SPI_GetState(SPI_CAN) == HAL_SPI_STATE_READY)
+    if ((MCP2515_ReadByte(MCP2515_CANSTAT) & 0xE0) == mode)
       return true;
-
-    loop--;
-  } while(loop > 0);
+  } while (HAL_GetTick() - start < MODE_CHANGE_TIMEOUT_MS);
 
   return false;
 }
@@ -57,57 +99,27 @@ bool MCP2515_Initialize(void)
 bool MCP2515_SetConfigMode(void)
 {
   /* configure CANCTRL Register */
-  MCP2515_WriteByte(MCP2515_CANCTRL, 0x80);
+  MCP2515_WriteByte(MCP2515_CANCTRL, MCP2515_MODE_CONFIG);
 
-  uint8_t loop = 10;
-
-  do {
-    /* confirm mode configuration */
-    if((MCP2515_ReadByte(MCP2515_CANSTAT) & 0xE0) == 0x80)
-      return true;
-
-    loop--;
-  } while(loop > 0);
-
-  return false;
+  return MCP2515_WaitMode(MCP2515_MODE_CONFIG);
 }
 
 /* change mode as normal mode */
 bool MCP2515_SetNormalMode(void)
 {
   /* configure CANCTRL Register */
-  MCP2515_WriteByte(MCP2515_CANCTRL, 0x00);
+  MCP2515_WriteByte(MCP2515_CANCTRL, MCP2515_MODE_NORMAL);
 
-  uint8_t loop = 10;
-
-  do {
-    /* confirm mode configuration */
-    if((MCP2515_ReadByte(MCP2515_CANSTAT) & 0xE0) == 0x00)
-      return true;
-
-    loop--;
-  } while(loop > 0);
-
-  return false;
+  return MCP2515_WaitMode(MCP2515_MODE_NORMAL);
 }
 
 /* Entering sleep mode */
 bool MCP2515_SetSleepMode(void)
 {
   /* configure CANCTRL Register */
-  MCP2515_WriteByte(MCP2515_CANCTRL, 0x20);
+  MCP2515_WriteByte(MCP2515_CANCTRL, MCP2515_MODE_SLEEP);
 
-  uint8_t loop = 10;
-
-  do {
-    /* confirm mode configuration */
-    if((MCP2515_ReadByte(MCP2515_CANSTAT) & 0xE0) == 0x20)
-      return true;
-
-    loop--;
-  } while(loop > 0);
-
-  return false;
+  return MCP2515_WaitMode(MCP2515_MODE_SLEEP);
 }
 
 /* MCP2515 SPI-Reset */
@@ -251,25 +263,32 @@ void MCP2515_BitModify(uint8_t address, uint8_t mask, uint8_t data)
 /* SPI Tx wrapper function  */
 static void SPI_Tx(uint8_t data)
 {
-  HAL_SPI_Transmit(SPI_CAN, &data, 1, SPI_TIMEOUT);
+  if (HAL_SPI_Transmit(SPI_CAN, &data, 1, SPI_TIMEOUT) != HAL_OK)
+    mcp2515_spi_hal_errors++;
 }
 
 /* SPI Tx wrapper function */
 static void SPI_TxBuffer(uint8_t *buffer, uint8_t length)
 {
-  HAL_SPI_Transmit(SPI_CAN, buffer, length, SPI_TIMEOUT);
+  if (HAL_SPI_Transmit(SPI_CAN, buffer, length, SPI_TIMEOUT) != HAL_OK)
+    mcp2515_spi_hal_errors++;
 }
 
-/* SPI Rx wrapper function */
+/* SPI Rx wrapper function (clocks out 0x00 instead of whatever is in the buffer) */
 static uint8_t SPI_Rx(void)
 {
-  uint8_t retVal;
-  HAL_SPI_Receive(SPI_CAN, &retVal, 1, SPI_TIMEOUT);
+  uint8_t dummy = 0x00;
+  uint8_t retVal = 0xFF;
+  if (HAL_SPI_TransmitReceive(SPI_CAN, &dummy, &retVal, 1, SPI_TIMEOUT) != HAL_OK)
+    mcp2515_spi_hal_errors++;
   return retVal;
 }
 
 /* SPI Rx wrapper function */
 static void SPI_RxBuffer(uint8_t *buffer, uint8_t length)
 {
-  HAL_SPI_Receive(SPI_CAN, buffer, length, SPI_TIMEOUT);
+  for (uint8_t i = 0; i < length; i++)
+    buffer[i] = 0x00;
+  if (HAL_SPI_TransmitReceive(SPI_CAN, buffer, buffer, length, SPI_TIMEOUT) != HAL_OK)
+    mcp2515_spi_hal_errors++;
 }

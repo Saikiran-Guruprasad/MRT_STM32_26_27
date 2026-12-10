@@ -124,6 +124,7 @@
 #define MCP2515_INIT_FAIL_READBACK       3  /* register write/read-back mismatches: unreliable SPI link */
 #define MCP2515_INIT_FAIL_CNF_READBACK   4  /* bit timing registers did not read back */
 #define MCP2515_INIT_FAIL_NORMAL_MODE    5  /* chip refused to enter normal mode */
+#define MCP2515_INIT_FAIL_FILTER_READBACK 6 /* mask/filter registers did not read back */
 
 typedef union{
   struct{

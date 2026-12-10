@@ -56,7 +56,7 @@ void CAN_Send_QuadFrame(void){
 	tx_quad_curr.frame.data6 = adc_buf[1] & 0xFF;
 	tx_quad_curr.frame.data7 = (adc_buf[1] >> 8) & 0xFF; //current 2
 
-	if (!CANSPI_Transmit(&tx_quad_curr)) tx_drop_count++;
+	if (!CANSPI_TransmitMailbox(CANSPI_TXB0, &tx_quad_curr)) tx_drop_count++; // always TXB0
 }
 
 void CAN_Heartbeat(void){
@@ -93,6 +93,13 @@ void motor_set(uint32_t channel, uint8_t dir, uint16_t pwm){
 	}
 	__HAL_TIM_SET_COMPARE(&htim5, channel, pwm);
 	__set_PRIMASK(primask);
+}
+
+// MCP2515 hardware acceptance filters: only the frames CAN_ProcessRx() handles reach
+// the RX buffers. Motor commands first (they get RXB0). Call before CANSPI_Initialize().
+void CAN_ConfigFilters(void){
+	const uint16_t ids[] = { pwm_msg, heartbeat_msg };
+	CANSPI_SetRxFilters(ids, sizeof(ids) / sizeof(ids[0]));
 }
 
 // handle one received CAN frame, if any

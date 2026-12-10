@@ -28,7 +28,7 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-#define wrist 9
+#define lb 11  // LB node number (wrist = 9, gripper = 10)
 #define CAN_FAIL 10000
 
 #define QUAD_DATA 0b00010  //SEND QUAD DATAS
@@ -38,7 +38,6 @@
 #define HEARTBEATED 0b00001 //HEARTBEAT SENT
 
 #define PWM 0b10010 //PWM TO BE RECEIVED
-#define START_NODE 0b10100 //NODE START COMMAND
 
 #define PWM_INTERRUPT 0b01010
 
@@ -51,7 +50,7 @@
 #define BUSOFF_CHECK_PERIOD_MS 200
 
 #define CMD_TTL_MS 200
-#define CAN_TX_PERIOD_MS 10   // PLACEHOLDER: set your real quad-frame period
+#define CAN_TX_PERIOD_MS 500  // 2 Hz quad frame, same as the wheel nodes
 #define DEBOUNCE_TIME    20   // PLACEHOLDER: ms, set to your switch's bounce time
 
 /* USER CODE END PTD */
@@ -96,13 +95,11 @@ uCAN_MSG rx;
 
 uint8_t timer = 0;
 static volatile uint32_t counter = 0;
-static volatile uint8_t heartbeater = 0;
+static volatile uint16_t heartbeater = 0;
 static volatile uint32_t CAN_failed_counter = 0;
 static uint32_t last_bussoff_check_tick = 0;
 static volatile uint32_t tx_drop_count = 0;
 volatile bool beat_pls = false;
-//volatile bool start_node = false;
-//volatile bool start_node_init = false;
 volatile bool CAN_checker = false;
 
 static volatile uint16_t pwm_left = 0;
@@ -118,16 +115,15 @@ static volatile uint32_t limit_edges_left = 0, limit_edges_right = 0;
 static volatile uint32_t limit_stops = 0;
 static uint8_t reported_left = 0, reported_right = 0;   // last limit-switch state sent in PWM_INTERRUPT
 
-uint16_t pwm_msg_left = MAKE_ARBITRATION_ID(wrist, PWM);
-uint16_t start_node_msg = MAKE_ARBITRATION_ID(wrist, START_NODE);
+uint16_t pwm_msg_left = MAKE_ARBITRATION_ID(lb, PWM);
 
-uint16_t quad_msg = MAKE_ARBITRATION_ID(wrist, QUAD_DATA);
-uint16_t sensor_check_msg = MAKE_ARBITRATION_ID(wrist, SENSORS_CHECK);
+uint16_t quad_msg = MAKE_ARBITRATION_ID(lb, QUAD_DATA);
+uint16_t sensor_check_msg = MAKE_ARBITRATION_ID(lb, SENSORS_CHECK);
 
-uint16_t heartbeat_msg = MAKE_ARBITRATION_ID(wrist, HEARTBEAT);
-uint16_t heartbeated_msg = MAKE_ARBITRATION_ID(wrist, HEARTBEATED);
+uint16_t heartbeat_msg = MAKE_ARBITRATION_ID(lb, HEARTBEAT);
+uint16_t heartbeated_msg = MAKE_ARBITRATION_ID(lb, HEARTBEATED);
 
-uint16_t pwminterrupted_msg = MAKE_ARBITRATION_ID(wrist, PWM_INTERRUPT);
+uint16_t pwminterrupted_msg = MAKE_ARBITRATION_ID(lb, PWM_INTERRUPT);
 
 uint16_t angle[2] = {0,0};
 uint16_t angle_last[2] = {0,0};
@@ -197,15 +193,16 @@ void CAN_Send_QuadFrame(){
 	tx_quad_curr.frame.data4 = adc_buf[0] & 0xFF;
 	tx_quad_curr.frame.data5 = (adc_buf[0] >> 8) & 0xFF;
 
-	if (!CANSPI_Transmit(&tx_quad_curr)) tx_drop_count++;
+	if (!CANSPI_TransmitMailbox(CANSPI_TXB0, &tx_quad_curr)) tx_drop_count++; // always TXB0
 }
 
 void CAN_Heartbeat(void){
     if (beat_pls){
 		tx_heartbeat.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
 		tx_heartbeat.frame.id = heartbeated_msg;
-		tx_heartbeat.frame.dlc = 1;
-		tx_heartbeat.frame.data0 = heartbeater;
+		tx_heartbeat.frame.dlc = 2;
+		tx_heartbeat.frame.data0 = heartbeater & 0xFF;        // LSB
+		tx_heartbeat.frame.data1 = (heartbeater >> 8) & 0xFF; // MSB
 		beat_pls = false;
 		if (!CANSPI_Transmit(&tx_heartbeat)) tx_drop_count++;
     }
@@ -301,6 +298,12 @@ int main(void)
   /* USER CODE BEGIN 2 */
 
   HAL_Delay(1000);
+  /* MCP2515 hardware acceptance filters: only the frames the main loop handles reach
+   * the RX buffers. PWM first (it gets RXB0). */
+  {
+    const uint16_t rx_ids[] = { pwm_msg_left, heartbeat_msg };
+    CANSPI_SetRxFilters(rx_ids, sizeof(rx_ids) / sizeof(rx_ids[0]));
+  }
   CAN_checker = CANSPI_Initialize();
   HAL_Delay(1000);
 
@@ -330,15 +333,14 @@ int main(void)
   while (1)
   {
   /* USER CODE END WHILE */
-	  limit_poll();
   /* USER CODE BEGIN 3 */
+	  limit_poll();
 
     if (CAN_failed_counter>=CAN_FAIL){
   	  __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, 0);
   	  __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_4, 0);
   	  HAL_GPIO_WritePin(GPIOA,GPIO_PIN_4,0);
   	  HAL_GPIO_WritePin(GPIOA,GPIO_PIN_5,0);
-//  	  start_node = false;
     }
 
     if (HAL_GetTick() - last_cmd_tick >= CMD_TTL_MS){
@@ -357,34 +359,10 @@ int main(void)
 
     if (HAL_GetTick() - last_bussoff_check_tick >= BUSOFF_CHECK_PERIOD_MS){
   	  last_bussoff_check_tick = HAL_GetTick();
-  	  if (CANSPI_isBussOff()){
+  	  if (!CAN_checker || CANSPI_isBussOff()){ // also retries a failed boot-time init
   		  CAN_checker = CANSPI_Initialize();
   	  }
     }
-
-//    if (!start_node){
-//	//  	  HAL_Delay(500);
-//	//  	  HAL_GPIO_WritePin(GPIOC,GPIO_PIN_13,0);
-//	//  	  HAL_Delay(100);
-//	//  	  HAL_GPIO_WritePin(GPIOC,GPIO_PIN_13,1);
-//	//  	  HAL_Delay(100);
-//		  while(!CANSPI_Receive(&rx)){}
-//		  if (rx.frame.id == start_node_msg){
-//	//  		  HAL_GPIO_WritePin(GPIOC,GPIO_PIN_13,0);
-//	//  		  HAL_Delay(100);
-//	//  		  HAL_GPIO_WritePin(GPIOC,GPIO_PIN_13,1);
-//	//  		  HAL_Delay(100);
-//			  start_node = true;
-//			  start_node_init = true;
-//			  delay_us(50);
-//		  }
-//		  else if (rx.frame.id == sensor_check_msg){
-////			  CAN_Send_SensorCheck();
-//		  }
-//		  else if (start_node_init){
-//			  start_node = true;
-//		  }
-//    }
 
       HAL_GPIO_WritePin(GPIOC, GPIO_PIN_14, CAN_checker ? GPIO_PIN_SET : GPIO_PIN_RESET);
 
@@ -406,6 +384,8 @@ int main(void)
 	  		  CAN_Heartbeat();
 	  	  }
 	  }
+
+	  CANSPI_TxService(); // heartbeat / limit-switch frames -> TXB2
 
 	  /* Live RPM: signed count delta over real elapsed ms (not loop iterations) */
 	  uint32_t rpm_now = HAL_GetTick();
@@ -836,7 +816,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(GPIOA, DIR1_Pin|DIR2_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, CAN_CS_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(CAN_CS_GPIO_Port, CAN_CS_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pins : PC13 SPI_debug_Pin I2C_debug_Pin */
   GPIO_InitStruct.Pin = GPIO_PIN_13|SPI_debug_Pin;

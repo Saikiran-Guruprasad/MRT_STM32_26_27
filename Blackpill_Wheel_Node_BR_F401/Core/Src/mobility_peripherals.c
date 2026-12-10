@@ -24,22 +24,23 @@ volatile uint32_t i2c_err_count = 0; // bus faults that needed a recovery (not p
 
 // UART debug: one text line is formatted every UART_DBG_PERIOD_MS and pushed out a byte at a time
 // from the main loop (no USART1 IRQ/DMA configured), so it never blocks motor/CAN handling
-static char uart_dbg_buf[128];
+static char uart_dbg_buf[160]; // longest line ~125 characters
 static uint16_t uart_dbg_len = 0, uart_dbg_pos = 0;
 static uint32_t last_uart_dbg_tick = 0;
 
 volatile uint16_t adc_buf[2]; // written by ADC DMA (circular)
 
-uint16_t enc1_count;
-uint16_t enc2_count;
-uint32_t vel_time[2] = {0,0};
-uint16_t quad_count[2] = {0,0};
-uint16_t old_count;
-uint16_t enc1_vel;
-uint16_t enc2_vel;
+// drive wheel velocity (CAN_Send_Sensors): TIM2 count and tick at the previous send
+static uint16_t drive_prev_count = 0;
+static uint32_t drive_prev_tick = 0;
+static bool drive_prev_valid = false;
+volatile int16_t drive_omega_mrad_s = 0;
 
-uCAN_MSG tx_motor;
-uCAN_MSG tx_sensor;
+// steering angle: AS5600 + BNO055 gyro + TIM3 quad, fused (steer_filter.h); started by the first
+// AS5600 reading with its magnet seen, fed from i2c_poll and steer_poll
+SteerFilter steer_filter;
+
+uCAN_MSG tx_sensors;
 uCAN_MSG tx_sensor_check;
 
 uCAN_MSG tx_heartbeat;
@@ -48,30 +49,32 @@ uCAN_MSG tx_pwminterrupt;
 uCAN_MSG rx;
 
 static volatile uint16_t heartbeater = 0;
-volatile uint32_t last_cmd_tick = 0; // time of the last EXPLICIT_PWM / DRIVE_PWM frame
+volatile uint32_t last_motors_tick = 0;   // time of the last accepted MOTORS frame
+volatile bool motors_timed_out = true;    // no MOTORS frame yet after boot
+static uint8_t last_seq = 0;              // sequence of the last applied MOTORS frame (0 = none yet)
+static uint32_t first_reply_tick = 0;     // first heartbeat reply after boot (0 = none yet)
 static volatile uint32_t tx_drop_count = 0;
 volatile bool CAN_checker = false;
 volatile uint32_t can_init_attempts = 0;
 
-uint16_t exp_pwm_msg = MAKE_ARBITRATION_ID(BR,EXPLICIT_PWM);
-uint16_t dr_pwm_msg = MAKE_ARBITRATION_ID(BR,DRIVE_PWM);
-uint16_t motor_msg = MAKE_ARBITRATION_ID(BR, MOTOR_DATA);
-uint16_t sensor_msg = MAKE_ARBITRATION_ID(BR, SENSOR_DATA);
-uint16_t sensor_check_msg = MAKE_ARBITRATION_ID(BR, SENSORS_CHECK);
-uint16_t pwminterrupted_msg = MAKE_ARBITRATION_ID(BR,PWM_INTERRUPT);
-uint16_t heartbeat_msg = MAKE_ARBITRATION_ID(BR, HEARTBEAT);
-uint16_t heartbeated_msg = MAKE_ARBITRATION_ID(BR, HEARTBEATED);
+uint16_t motors_msg = MAKE_ARBITRATION_ID(NODE_ID, MOTORS_TYPE);
+uint16_t sensors_msg = MAKE_ARBITRATION_ID(NODE_ID, SENSORS_TYPE);
+uint16_t sensor_check_msg = MAKE_ARBITRATION_ID(NODE_ID, SENSORS_CHECK);
+uint16_t pwminterrupted_msg = MAKE_ARBITRATION_ID(NODE_ID, LIMIT_TYPE);
+uint16_t heartbeat_msg = MAKE_ARBITRATION_ID(NODE_ID, HEARTBEAT_TYPE);
+uint16_t heartbeated_msg = MAKE_ARBITRATION_ID(NODE_ID, HEARTBEAT_REPLY_TYPE);
 
 // per-switch tick of the last accepted EXTI edge (uint32_t to match HAL_GetTick)
 static volatile uint32_t last_edge_left = 0, last_edge_right = 0;
 
 // Limit switches: PB2 = left (blocks dir 0), PB10 = right (blocks dir 1), HIGH = pressed (switch to 3V3, pull-down).
-// Press: the EXTI callback zeroes the PWM of every motor moving into the switch, immediately.
-// A PWM command toward a pressed switch is read but applied as 0; away from it runs normally.
+// They are the steering end stops: they block the steering motor (TIM5 CH3) only, never the drive.
+// Press: the EXTI callback zeroes the steering PWM if it is moving into the switch, immediately.
+// A steering command toward a pressed switch is read but applied as 0; away from it runs normally.
 // Release is not tracked: the pin is read at each command, so a released switch unblocks itself.
-static uint8_t reported_left = 0, reported_right = 0;   // last state sent in PWM_INTERRUPT
-// commanded state per motor (explicit = TIM5 CH3 / PA4, drive = TIM5 CH4 / PA5)
-static volatile uint8_t cmd_dir_exp = 0, cmd_dir_dr = 0;
+static uint8_t reported_left = 0, reported_right = 0;   // last state sent in the LIMIT frame
+// commanded steering direction (TIM5 CH3 / PA5)
+static volatile uint8_t cmd_dir_exp = 0;
 // diagnostics for the debugger's Live Expressions: confirmed presses (debounced) and actual blocks applied
 volatile uint32_t limit_edges_left = 0, limit_edges_right = 0;
 volatile uint32_t limit_stops = 0;
@@ -113,7 +116,7 @@ void i2c_bus_recover(void){
 	HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET); i2c_gpio_delay();
 	HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_SET); i2c_gpio_delay();
 	HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_SET); i2c_gpio_delay();
-	if (HAL_I2C_Init(&hi2c1) != HAL_OK) Error_Handler(); // Init settings survive DeInit; MspInit re-runs
+	if (HAL_I2C_Init(&hi2c1) != HAL_OK) i2c_err_count++; // no Error_Handler at run time; retried on the next fault
 }
 
 // Blocking BNO055 bring-up: wait for CHIP_ID (the chip needs ~650 ms after power-up), then NDOF.
@@ -223,6 +226,10 @@ void i2c_poll(void){
 			status_as = status_as_buf;
 			angle[0] = angle_buf[0]; // 0x0E: ANGLE bits 11:8
 			angle[1] = angle_buf[1]; // 0x0F: ANGLE bits 7:0
+			// only with the magnet detected (STATUS bit5 MD): a read that succeeds without one is
+			// not an angle
+			if (status_as & 0x20)
+				steer_filter_mag(&steer_filter, ((uint16_t)(angle[0] & 0x0F) << 8) | angle[1], now);
 			i2c_state = bno_ok ? I2C_BNO_STATUS : I2C_IDLE;
 			break;
 		case I2C_BNO_STATUS:
@@ -232,6 +239,13 @@ void i2c_poll(void){
 			status_bn = status_bn_buf;
 			angvel[0] = angvel_buf[0];
 			angvel[1] = angvel_buf[1];
+			// gyro X (the axis the KF test rig used) -> counts/s; only while the BNO055 runs its
+			// fusion (SYS_STATUS 5), the same gate as the test rig
+			if (status_bn == 5){
+				int16_t gx = (int16_t)(angvel[0] | (angvel[1] << 8));
+				steer_filter_gyro(&steer_filter,
+				        (float)gx * BNO_GYRO_DPS_PER_LSB * (STEER_MAG_COUNTS_PER_REV / 360.0f));
+			}
 			i2c_state = I2C_IDLE;
 			break;
 		default:
@@ -240,8 +254,9 @@ void i2c_poll(void){
 	}
 }
 
-// IMU (and AS5600) values as sent in the SENSOR_DATA frame, as text on USART1. Example:
-// IMU ok=1 sys=5 gx_raw=-12 gx_mdps=-750 | AS ok=1 st=0x20 ang=1234 | i2c_err=0
+// IMU, AS5600 and steering filter values as text on USART1. Example:
+// IMU ok=1 sys=5 gx_raw=-12 gx_mdps=-750 | AS ok=1 st=0x20 ang=1234 | KF ok=1 th=1236 slip=0 | i2c_err=0
+// (th: filtered angle in AS5600 counts, before STEER_ZERO; ok=0 also when it is a filter fault)
 void uart_dbg_poll(void){
 	if (uart_dbg_pos < uart_dbg_len){
 		if (__HAL_UART_GET_FLAG(&huart1, UART_FLAG_TXE)) huart1.Instance->DR = uart_dbg_buf[uart_dbg_pos++];
@@ -252,48 +267,133 @@ void uart_dbg_poll(void){
 
 	int16_t gx = (int16_t)(angvel[0] | (angvel[1] << 8)); // GYR_DATA_X, 16 LSB = 1 dps
 	uint16_t ang = ((angle[0] & 0x0F) << 8) | angle[1];   // AS5600 ANGLE, 12 bit
+	bool kf_ok = !steer_filter_fault(&steer_filter, last_uart_dbg_tick);
 	int n = snprintf(uart_dbg_buf, sizeof(uart_dbg_buf),
-			"IMU ok=%u sys=%u gx_raw=%d gx_mdps=%ld | AS ok=%u st=0x%02X ang=%u | i2c_err=%lu\r\n",
+			"IMU ok=%u sys=%u gx_raw=%d gx_mdps=%ld | AS ok=%u st=0x%02X ang=%u"
+			" | KF ok=%u th=%u slip=%lu | i2c_err=%lu\r\n",
 			bno_ok ? 1u : 0u, (unsigned)status_bn, gx, (long)gx * 125 / 2,
-			as_ok ? 1u : 0u, (unsigned)status_as, (unsigned)ang, (unsigned long)i2c_err_count);
+			as_ok ? 1u : 0u, (unsigned)status_as, (unsigned)ang,
+			kf_ok ? 1u : 0u, (unsigned)(steer_filter.theta + 0.5f), (unsigned long)steer_filter.slips,
+			(unsigned long)i2c_err_count);
 	if (n < 0) return;
 	uart_dbg_len = (n < (int)sizeof(uart_dbg_buf)) ? n : sizeof(uart_dbg_buf) - 1;
 	uart_dbg_pos = 0;
 }
 
-void CAN_Send_MotorFrame(void){
-	enc1_count = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
-	enc2_count = (uint16_t)__HAL_TIM_GET_COUNTER(&htim2);
-	enc1_vel = vel(enc1_count);
-	enc2_vel = vel(enc2_count);
+// Drive wheel angular velocity in milli-rad/s from the TIM2 count change since the previous call.
+// (int16_t) of the uint16 difference keeps a counter wrap (0 <-> 65535) a small signed step.
+static int16_t drive_omega_update(void){
+	uint16_t cnt = (uint16_t)__HAL_TIM_GET_COUNTER(&htim2);
+	uint32_t now = HAL_GetTick();
+	float mrad_s = 0.0f;
+	if (drive_prev_valid && now != drive_prev_tick){
+		int16_t dcount = (int16_t)(uint16_t)(cnt - drive_prev_count);
+		float dt_s = (now - drive_prev_tick) / 1000.0f;
+		mrad_s = (INVERT_DRIVE_ENCODER ? -1.0f : 1.0f) * (float)dcount / DRIVE_COUNTS_PER_WHEEL_REV
+		         * 6.283185307f / dt_s * 1000.0f;
+	}
+	drive_prev_count = cnt;
+	drive_prev_tick = now;
+	drive_prev_valid = true;
+	if (mrad_s > 32767.0f) mrad_s = 32767.0f;
+	if (mrad_s < -32768.0f) mrad_s = -32768.0f;
+	return (int16_t)(mrad_s >= 0.0f ? mrad_s + 0.5f : mrad_s - 0.5f);
+}
 
-    tx_motor.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
-    tx_motor.frame.id = motor_msg;
-    tx_motor.frame.dlc = 8;
-    tx_motor.frame.data0 = enc1_count & 0xFF;
-    tx_motor.frame.data1 = (enc1_count >> 8) & 0xFF; //explicit encoder
+// angle in rad wrapped to -pi..pi
+static float wrap_pi(float a){
+	while (a > 3.14159265f) a -= 6.283185307f;
+	while (a < -3.14159265f) a += 6.283185307f;
+	return a;
+}
 
-    tx_motor.frame.data2 = enc2_count & 0xFF;
-    tx_motor.frame.data3 = (enc2_count >> 8) & 0xFF; //drive encoder
+// float -> int16 field, rounded; clamped to +-32767 so a large value never reads as SENSOR_INVALID
+static int16_t to_field(float v){
+	if (v > 32767.0f) v = 32767.0f;
+	if (v < -32767.0f) v = -32767.0f;
+	return (int16_t)(v >= 0.0f ? v + 0.5f : v - 0.5f);
+}
 
-    tx_motor.frame.data4 = adc_buf[0] & 0xFF;
-    tx_motor.frame.data5 = (adc_buf[0] >> 8) & 0xFF; //explicit current
+// filtered AS5600 angle -> rad, sign INVERT_STEER_SENSOR (+ = left), minus STEER_ZERO (the
+// angle read with the wheel straight) -> 0.0001 rad, -pi..pi;
+// invalid while the filter has no AS5600 reading with its magnet (STATUS bit5 MD) in the last
+// STEER_FILTER_MAG_TIMEOUT_MS
+static bool steer_angle_rad(float *out){
+	if (!steer_filter_valid(&steer_filter, HAL_GetTick())) return false;
+	float a = steer_filter_angle_rad(&steer_filter);
+	if (INVERT_STEER_SENSOR) a = -a;
+	*out = wrap_pi(a - (float)STEER_ZERO);
+	return true;
+}
 
-    tx_motor.frame.data6 = adc_buf[1] & 0xFF;
-    tx_motor.frame.data7 = (adc_buf[1] >> 8) & 0xFF; //drive current
+static int16_t steer_angle_e4_rad(void){
+	float a;
+	if (!steer_angle_rad(&a)) return SENSOR_INVALID;
+	return to_field(a * 10000.0f);
+}
 
-    if (!CANSPI_Transmit(&tx_motor)) tx_drop_count++;
+// Software steering limit: +-STEER_SOFT_LIMIT_DEG from the calibrated front (STEER_ZERO).
+// A steering command (contract sign, + = left) that would take the wheel further past the limit
+// is applied as 0; turning back toward the front is always allowed. While the angle is unknown
+// (filter not valid) the soft limit can't act; the limit switches still do.
+static int8_t steer_cmd_sign = 0;          // sign of the last applied steering command (0 = stopped)
+volatile bool steer_soft_cut = false;      // the soft limit is holding the steering at 0
+volatile uint32_t steer_soft_stops = 0;    // times the soft limit cut the steering (Live Expressions)
 
-    tx_sensor.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
-    tx_sensor.frame.id = sensor_msg;
-    tx_sensor.frame.dlc = 4;
-	tx_sensor.frame.data0 = angle[1];  //LSB TO MSB (AS5600 sends MSB first)
-	tx_sensor.frame.data1 = angle[0];
+static bool steer_soft_limit_hit(int16_t steer){
+	float a;
+	if (steer == 0 || !steer_angle_rad(&a)) return false;
+	const float lim = STEER_SOFT_LIMIT_DEG * (3.14159265f / 180.0f);
+	return (steer > 0 && a >= lim) || (steer < 0 && a <= -lim);
+}
 
-	tx_sensor.frame.data2 = angvel[0]; //LSB TO MSB
-	tx_sensor.frame.data3 = angvel[1];
+// every main-loop pass: stop the steering the moment it reaches the limit while still driving into it
+void steer_soft_limit_poll(void){
+	if (steer_cmd_sign == 0 || !steer_soft_limit_hit(steer_cmd_sign)) return;
+	uint32_t primask = __get_PRIMASK();
+	__disable_irq();
+	__HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, 0);
+	__set_PRIMASK(primask);
+	steer_cmd_sign = 0;
+	steer_soft_cut = true;
+	steer_soft_stops++;
+}
 
-    if (!CANSPI_Transmit(&tx_sensor)) tx_drop_count++;
+// motor current in 0.01 A: A = (reading - offset) * scale; scale 0 = not calibrated -> invalid
+static int16_t current_e2_amp(uint16_t raw, float offset, float scale){
+	if (scale == 0.0f) return SENSOR_INVALID;
+	return to_field(((float)raw - offset) * scale * 100.0f);
+}
+
+// SENSORS (the only periodic frame, layout in the header) -> TXB0 mailbox:
+// a newer frame replaces one that was never ACKed.
+void CAN_Send_Sensors(void){
+	int16_t omega = drive_omega_update();
+	drive_omega_mrad_s = omega;
+	// raw ADC: adc_buf[1] = drive, adc_buf[0] = steering motor current
+	int16_t i_drive = current_e2_amp(adc_buf[1], (float)DRIVE_CURRENT_OFFSET, (float)DRIVE_CURRENT_SCALE);
+	int16_t i_steer = current_e2_amp(adc_buf[0], (float)STEER_CURRENT_OFFSET, (float)STEER_CURRENT_SCALE);
+	int16_t ang = steer_angle_e4_rad();
+
+	tx_sensors.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
+	tx_sensors.frame.id = sensors_msg;
+	tx_sensors.frame.dlc = 8;
+	tx_sensors.frame.data0 = (uint16_t)i_drive & 0xFF;
+	tx_sensors.frame.data1 = ((uint16_t)i_drive >> 8) & 0xFF; // drive current, 0.01 A
+	tx_sensors.frame.data2 = (uint16_t)i_steer & 0xFF;
+	tx_sensors.frame.data3 = ((uint16_t)i_steer >> 8) & 0xFF; // steer current, 0.01 A
+	tx_sensors.frame.data4 = (uint16_t)omega & 0xFF;
+	tx_sensors.frame.data5 = ((uint16_t)omega >> 8) & 0xFF;   // drive velocity, 0.001 rad/s
+	tx_sensors.frame.data6 = (uint16_t)ang & 0xFF;
+	tx_sensors.frame.data7 = ((uint16_t)ang >> 8) & 0xFF;     // steering angle, 0.0001 rad
+	if (!CANSPI_TransmitMailbox(CANSPI_TXB0, &tx_sensors)) tx_drop_count++;
+}
+
+// I2C_debug LED condition: IMU running, AS5600 answering (as_ok is cleared on a failed read) and
+// its magnet detected (STATUS bit5 MD; status_as is zeroed on a failed read) - i.e. both sensors
+// the steering filter depends on are delivering usable data
+bool i2c_sensors_ok(void){
+	return bno_ok && as_ok && (status_as & 0x20);
 }
 
 void CAN_Send_SensorCheck(void){
@@ -326,16 +426,45 @@ static uint8_t dir_blocked(uint8_t dir){
 	return HAL_GPIO_ReadPin(GPIOB, (dir == 0) ? GPIO_PIN_2 : GPIO_PIN_10) == GPIO_PIN_SET;
 }
 
+// reported (ROS) left / right switch: LIMIT_SWAP exchanges the two inputs. Reporting only; the
+// blocking in motor_set / EXTI still uses the pins directly.
+static uint8_t limit_left(void){ return dir_blocked(LIMIT_SWAP ? 1 : 0); }
+static uint8_t limit_right(void){ return dir_blocked(LIMIT_SWAP ? 0 : 1); }
+
+// heartbeat_reply, DLC 8:
+//   data0-1 : uint16 LE sum of the request bytes
+//   data2   : state (STATE_BIT_*): restarted (boot until RESTARTED_HOLD_MS after the first reply),
+//             limit_left, limit_right, filter_fault (steering angle unknown, or quad slipped
+//             against the AS5600 in the last second), steer_cut (the +-130 deg software limit is
+//             holding the steering), motors_timed_out
+//   data3   : PROTOCOL_VERSION   data4-5 : CONFIG_HASH (LE)
+//   data6   : last applied MOTORS sequence (0 = none since boot)   data7 : overflows (not counted, 0)
 void CAN_Heartbeat(void){
+	uint32_t now = HAL_GetTick();
+	if (first_reply_tick == 0) first_reply_tick = now ? now : 1;
+	uint8_t state = 0;
+	if (now - first_reply_tick < RESTARTED_HOLD_MS) state |= 1u << STATE_BIT_RESTARTED;
+	if (limit_left()) state |= 1u << STATE_BIT_LIMIT_LEFT;
+	if (limit_right()) state |= 1u << STATE_BIT_LIMIT_RIGHT;
+	if (steer_filter_fault(&steer_filter, now)) state |= 1u << STATE_BIT_FILTER_FAULT;
+	if (steer_soft_cut) state |= 1u << STATE_BIT_STEER_CUT;
+	if (motors_timed_out) state |= 1u << STATE_BIT_MOTORS_TIMED_OUT;
+
 	tx_heartbeat.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
 	tx_heartbeat.frame.id = heartbeated_msg;
-	tx_heartbeat.frame.dlc = 2;
+	tx_heartbeat.frame.dlc = 8;
 	tx_heartbeat.frame.data0 = heartbeater & 0xFF;        // LSB
 	tx_heartbeat.frame.data1 = (heartbeater >> 8) & 0xFF; // MSB
+	tx_heartbeat.frame.data2 = state;
+	tx_heartbeat.frame.data3 = PROTOCOL_VERSION;
+	tx_heartbeat.frame.data4 = CONFIG_HASH & 0xFF;
+	tx_heartbeat.frame.data5 = (CONFIG_HASH >> 8) & 0xFF;
+	tx_heartbeat.frame.data6 = last_seq;
+	tx_heartbeat.frame.data7 = 0;
 	if (!CANSPI_Transmit(&tx_heartbeat)) tx_drop_count++;
 }
 
-// TTL expiry: zero both PWMs, leave DIR pins and cmd_dir_* as commanded
+// TTL expiry / CAN re-init: zero both PWMs, leave DIR pins and cmd_dir_exp as commanded
 void motors_stop(void){
 	uint32_t primask = __get_PRIMASK();
 	__disable_irq();
@@ -344,27 +473,28 @@ void motors_stop(void){
 	__set_PRIMASK(primask);
 }
 
-// set dir + PWM of one motor (TIM_CHANNEL_3 = explicit, TIM_CHANNEL_4 = drive), forced to 0 if
-// that direction is blocked. Interrupts are off so a switch press can't land between the check
-// and the compare write and be overwritten.
+// set dir + PWM of one motor (TIM_CHANNEL_3 = explicit/steering, TIM_CHANNEL_4 = drive). Steering
+// is forced to 0 if its direction runs into a pressed limit switch; drive is never blocked.
+// Interrupts are off so a switch press can't land between the check and the compare write.
+// DIR pairing (CH3 -> PA5, CH4 -> PA4) is as on the working boards; confirm on the bench.
 void motor_set(uint32_t channel, uint8_t dir, uint16_t pwm){
 	uint32_t primask = __get_PRIMASK();
 	__disable_irq();
 	if (channel == TIM_CHANNEL_3){
 		cmd_dir_exp = dir;
 		HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, dir);
+		__HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, dir_blocked(dir) ? 0 : pwm);
 	} else {
-		cmd_dir_dr = dir;
-		HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, dir); //cehck ts woah it has to be flipped???
+		HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, dir);
+		__HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_4, pwm);
 	}
-	__HAL_TIM_SET_COMPARE(&htim5, channel, dir_blocked(dir) ? 0 : pwm);
 	__set_PRIMASK(primask);
 }
 
 // telemetry only: report switch state changes over CAN (blocking is done by the EXTI and motor_set)
 void limit_poll(void){
-	uint8_t left = dir_blocked(0);
-	uint8_t right = dir_blocked(1);
+	uint8_t left = limit_left();
+	uint8_t right = limit_right();
 	if (left != reported_left || right != reported_right){
 		reported_left = left;
 		reported_right = right;
@@ -383,25 +513,102 @@ void i2c_seq_sync(void){
 	i2c_seq_tick = HAL_GetTick();
 }
 
+// steering filter with this board's noise values (board_config.h, from configs/boards/<wheel>.yaml)
+void steer_init(void){
+	const SteerFilterNoise noise = {
+		.q_theta = (float)STEER_FILTER_Q_THETA,
+		.q_omega = (float)STEER_FILTER_Q_OMEGA,
+		.r_mag = (float)STEER_FILTER_R_MAG,
+		.r_gyro = (float)STEER_FILTER_R_GYRO,
+		.r_quad = (float)STEER_FILTER_R_QUAD,
+	};
+	steer_filter_init(&steer_filter, &noise);
+}
+
+// one predict + quad update per ms (the filter skips the passes in between)
+void steer_poll(void){
+	steer_filter_step(&steer_filter, HAL_GetTick(), (uint16_t)__HAL_TIM_GET_COUNTER(&htim3));
+}
+
 void uart_dbg_boot(bool can_ok){
 	int n = snprintf(uart_dbg_buf, sizeof(uart_dbg_buf), "BOOT bno_ok=%u can_ok=%u\r\n",
 			bno_ok ? 1u : 0u, can_ok ? 1u : 0u);
 	if (n > 0) HAL_UART_Transmit(&huart1, (uint8_t *)uart_dbg_buf, n, 50); // blocking is fine at boot
 }
 
-// handle one received CAN frame, if any
+// MCP2515 hardware acceptance filters: only the frames CAN_ProcessRx() handles reach
+// the RX buffers. Motor commands first (they get RXB0). Call before CANSPI_Initialize().
+void CAN_ConfigFilters(void){
+	// RXF0/1 (RXB0) = MOTORS + HEARTBEAT, RXF2 (RXB1) = sensor check (unused slots repeat the last id)
+	const uint16_t ids[] = { motors_msg, heartbeat_msg, sensor_check_msg };
+	CANSPI_SetRxFilters(ids, sizeof(ids) / sizeof(ids[0]));
+}
+
+// discard whatever the MCP2515 already holds (frames received during the boot delays or before a re-init)
+void CAN_FlushRx(void){
+	for (int i = 0; i < CAN_RX_MAX_PER_PASS && CANSPI_messagesInBuffer(); i++){
+		(void)CANSPI_Receive(&rx);
+	}
+}
+
+// contract duty (+-MOTORS_RAW_MAX) -> TIM5 compare 0..255 (ARR 255): full command = full duty
+static uint16_t duty_to_compare(int16_t v){
+	uint32_t a = (uint32_t)(v < 0 ? -(int32_t)v : v);
+	return (uint16_t)((a * 255u + MOTORS_RAW_MAX / 2) / MOTORS_RAW_MAX);
+}
+
+// contract sign (drive + = forward, steer + = left) -> DIR pin level; invert from board_config.h
+// (INVERT_DRIVE_MOTOR / INVERT_STEER_MOTOR: true = a positive duty sets the DIR pin low)
+static uint8_t duty_to_dir(int16_t v, int invert){
+	uint8_t dir = (v > 0) ? 1 : 0;
+	return invert ? (uint8_t)(dir ^ 1) : dir;
+}
+
+// apply one accepted MOTORS frame (seq 0 = safe frame: both motors 0)
+static void motors_apply(int16_t drive, int16_t steer, uint8_t seq){
+	if (seq == 0){
+		drive = 0;
+		steer = 0;
+	} else {
+		last_seq = seq;
+	}
+	// the safe frame also refreshes the timer: it is a live "stop" from the Pi
+	last_motors_tick = HAL_GetTick();
+	motors_timed_out = false;
+	steer_soft_cut = steer_soft_limit_hit(steer);
+	if (steer_soft_cut) steer = 0;   // past the software limit and turning further: hold
+	steer_cmd_sign = (int8_t)((steer > 0) - (steer < 0));
+	motor_set(TIM_CHANNEL_4, duty_to_dir(drive, INVERT_DRIVE_MOTOR), duty_to_compare(drive));
+	motor_set(TIM_CHANNEL_3, duty_to_dir(steer, INVERT_STEER_MOTOR), duty_to_compare(steer)); // limit switches still block
+}
+
+// drain the MCP2515 (up to CAN_RX_MAX_PER_PASS frames): heartbeat / sensor check frames are
+// handled in arrival order, only the newest valid MOTORS frame is applied, once, at the end
 void CAN_ProcessRx(void){
-	if (CANSPI_Receive(&rx)){
-		//getting pwm as 1st dir and 2nd pwm
-		if (rx.frame.id == exp_pwm_msg){
-			last_cmd_tick = HAL_GetTick();
-			motor_set(TIM_CHANNEL_3, rx.frame.data0 ? 1 : 0, rx.frame.data1);
+	bool have_motors = false;
+	int16_t m_drive = 0, m_steer = 0;
+	uint8_t m_seq = 0;
+
+	for (int i = 0; i < CAN_RX_MAX_PER_PASS; i++){
+		if (!CANSPI_Receive(&rx)){
+			if (!CANSPI_messagesInBuffer()) break; // empty (a corrupt read just moves on to the next)
+			continue;
 		}
-		else if (rx.frame.id == dr_pwm_msg){
-			last_cmd_tick = HAL_GetTick();
-			motor_set(TIM_CHANNEL_4, rx.frame.data0 ? 1 : 0, rx.frame.data1);
+		// frames shorter than the bytes they use are dropped: the missing bytes would be stale
+		// register contents from an earlier frame in that MCP2515 RX buffer
+		if (rx.frame.id == motors_msg){
+			if (rx.frame.dlc != 5) continue;
+			int16_t d = (int16_t)(rx.frame.data0 | (rx.frame.data1 << 8));
+			int16_t s = (int16_t)(rx.frame.data2 | (rx.frame.data3 << 8));
+			if (d > MOTORS_RAW_MAX || d < -MOTORS_RAW_MAX ||
+			    s > MOTORS_RAW_MAX || s < -MOTORS_RAW_MAX) continue; // out of range: ignore
+			have_motors = true;
+			m_drive = d;
+			m_steer = s;
+			m_seq = rx.frame.data4;
 		}
 		else if (rx.frame.id == heartbeat_msg){
+			if (rx.frame.dlc < 2) continue;
 			heartbeater = (uint16_t)rx.frame.data0 + rx.frame.data1;
 			CAN_Heartbeat();
 		}
@@ -409,21 +616,14 @@ void CAN_ProcessRx(void){
 			CAN_Send_SensorCheck();
 		}
 	}
-}
 
-//obtaining velocity of the quadrature
-float vel(uint16_t curr_count){
-	vel_time[1] = HAL_GetTick();
-	quad_count[1] = curr_count;
-	float ans = (int16_t)(curr_count-old_count)/(vel_time[1]-vel_time[0]);
-	vel_time[0] = vel_time[1];
-	quad_count[0] = quad_count[1];
-	return ans;
+	if (have_motors) motors_apply(m_drive, m_steer, m_seq);
 }
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
-	// switch pressed (rising edge): zero the PWM of any motor driving into it, at once. Motors
-	// moving away are left alone, so release bounce can't stop a motor backing off the switch.
+	// switch pressed (rising edge): zero the steering PWM if it is driving into it, at once. Steering
+	// moving away is left alone, so release bounce can't stop it backing off the switch. The drive
+	// motor is not affected by the steering end stops.
 	// Debounce: act on the first edge that reads pressed, ignore that switch's further edges for
 	// DEBOUNCE_TIME ms. An edge that reads low (contact bounce) must not start the window, or the
 	// real press arriving a moment later would be ignored and the motor would not stop.
@@ -439,10 +639,6 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
 	if (dir == 0) limit_edges_left++; else limit_edges_right++;
 	if (cmd_dir_exp == dir && __HAL_TIM_GET_COMPARE(&htim5, TIM_CHANNEL_3)){
 		__HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, 0);
-		limit_stops++;
-	}
-	if (cmd_dir_dr == dir && __HAL_TIM_GET_COMPARE(&htim5, TIM_CHANNEL_4)){
-		__HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_4, 0);
 		limit_stops++;
 	}
 }

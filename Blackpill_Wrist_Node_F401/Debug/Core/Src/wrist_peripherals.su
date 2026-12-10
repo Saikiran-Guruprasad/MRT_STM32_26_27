@@ -1,6 +1,0 @@
-../Core/Src/wrist_peripherals.c:35:6:CAN_Send_QuadFrame	8	static
-../Core/Src/wrist_peripherals.c:62:6:CAN_Heartbeat	8	static
-../Core/Src/wrist_peripherals.c:71:6:delay_us	16	static
-../Core/Src/wrist_peripherals.c:77:6:motors_stop	24	static,ignoring_inline_asm
-../Core/Src/wrist_peripherals.c:86:6:motor_set	32	static,ignoring_inline_asm
-../Core/Src/wrist_peripherals.c:99:6:CAN_ProcessRx	8	static
