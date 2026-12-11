@@ -1,0 +1,6 @@
+../Core/Src/wrist_peripherals.c:35:6:CAN_Send_QuadFrame	2
+../Core/Src/wrist_peripherals.c:62:6:CAN_Heartbeat	2
+../Core/Src/wrist_peripherals.c:71:6:delay_us	2
+../Core/Src/wrist_peripherals.c:77:6:motors_stop	1
+../Core/Src/wrist_peripherals.c:86:6:motor_set	5
+../Core/Src/wrist_peripherals.c:99:6:CAN_ProcessRx	4
