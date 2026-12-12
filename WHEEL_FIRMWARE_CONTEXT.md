@@ -11,10 +11,12 @@ Read this first. It is dense on purpose. Paths are relative to `Desktop/STM32` u
 
   | board | NODE_ID | STEER_ZERO (rad) | R_MAG | R_GYRO |
   |---|---|---|---|---|
-  | FR | 1 | 2.644583 | 14.07 | 1.02 |
-  | FL | 2 | 0.48934 | 1.92 | 1.05 |
-  | BR | 3 | -0.777728 | 0.63 | 0.97 |
-  | BL | 4 | -1.233321 | 12.56 | 0.96 |
+  | FR | 1 | 1.244058 | 1.45 | 1.16 |
+  | FL | 2 | -0.966408 | 0.55 | 1.37 |
+  | BR | 3 | -2.988195 | 0.05 | 2.72 |
+  | BL | 4 | 1.517107 | 0.84 | 1.23 |
+
+  - Recalibrated 2026-12-13 (zero, R_MAG, R_GYRO only; mag_zero_offset FR 811, FL 3466, BR 2148, BL 989 AS5600 counts, STEER_ZERO = wrap_pi(counts * 2 pi / 4096)). Same values in every F401 and F411 project and in rover_2027 `configs/boards/<wheel>.yaml` (local clone, branch `config`).
 
   - All four share: Q_THETA 424.97, Q_OMEGA 4249.72, R_QUAD 1.0.
 - **Hardware and project settings:** **STM32F401CCU6** on all four boards (confirmed by the user). The projects were switched from CEU6: linker `STM32F401CCUX_*.ld` (64K RAM / 256K flash, `_estack` 0x20010000); `.cproject` MCU STM32F401CCUx and define `STM32F401xC`; `.ioc` CPN STM32F401CCU6 / Name STM32F401C(B-C)Ux; `.mxproject`; `board_config.h` `CHIP_STM32F401CCU`. `stm32f401xc.h` was added from `~/STM32Cube/Repository/STM32Cube_FW_F4_V1.28.3` (the same CMSIS version as the project). The startup file stays `startup_stm32f401ceux.s` (same vector table). The CPU runs at 72 MHz from the internal oscillator. CubeIDE managed build, MCP2515 over SPI2 (prescaler /16, crystal 8 MHz), CAN at 500 kbit/s.

@@ -6,9 +6,9 @@
  * (it refuses while values in configs/ are still to_be_confirmed). Until then this placeholder keeps
  * the project building with the same macro names. Its CONFIG_HASH does not match the YAML, so ROS
  * reports the board "flashed with another configuration" (not ready) until the generated file is here.
- * Values below reproduce the firmware's previous behaviour (no inversion), except
- * the steering zero and the steering filter, which come from wheel_calib_FR.txt (2026-12-10) and
- * are also in configs/boards/fr.yaml, so the generated header carries the same numbers.
+ * Values below reproduce the firmware's previous behaviour (no inversion), except the steering
+ * zero, R_MAG and R_GYRO, which come from the 2026-12-13 calibration and are also in
+ * configs/boards/fr.yaml, so the generated header carries the same numbers.
  */
 #ifndef WHEEL_BOARD_CONFIG_H
 #define WHEEL_BOARD_CONFIG_H
@@ -55,17 +55,17 @@
 #define INVERT_STEER_MOTOR 0
 #define INVERT_DRIVE_ENCODER 0
 #define INVERT_STEER_SENSOR 0
-/* rad: the angle read with the wheel straight. wheel_calib_FR.txt ENCODER_ZERO_RAW_COUNTS = 1724
- * (mean 151.521 deg, std 0.330 deg): 1724 * 2 pi / 4096 */
-#define STEER_ZERO (2.644583f)
+/* rad: the angle read with the wheel straight. Zero calibration of 2026-12-13:
+ * mag_zero_offset = 811 AS5600 counts: wrap_pi(811 * 2 pi / 4096) */
+#define STEER_ZERO (1.244058f)
 /* steering filter noise, AS5600 count units (steer_filter.h). R values measured
- * (wheel_calib_FR.txt); R_QUAD is a floor, the measured 0.00 would trust quad blindly; Q is one
- * value for all four wheels until Phase 2 is re-run with matched motion (measured here: 0.00 and
+ * (the 2026-12-13 calibration); R_QUAD is a floor, the measured 0.00 would trust quad blindly; Q is one
+ * value for all four wheels until Phase 2 is re-run with matched motion (measured in the older calibration file: 0.00 and
  * 2.24, about 2000 times below FL and BR) - see wheel_value_notes.md. */
 #define STEER_FILTER_Q_THETA (424.97f)
 #define STEER_FILTER_Q_OMEGA (4249.72f)
-#define STEER_FILTER_R_MAG (14.07f)
-#define STEER_FILTER_R_GYRO (1.02f)
+#define STEER_FILTER_R_MAG (1.45f)
+#define STEER_FILTER_R_GYRO (1.16f)
 #define STEER_FILTER_R_QUAD (1.0f)
 #define LIMIT_SWAP 0
 #define LIMIT_NORMALLY_CLOSED 0
