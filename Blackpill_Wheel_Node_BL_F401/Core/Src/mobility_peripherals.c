@@ -44,13 +44,13 @@ static uint32_t last_uart_dbg_tick = 0;
 
 volatile uint16_t adc_buf[2]; // written by ADC DMA (circular)
 
-// drive wheel velocity (CAN_Send_Sensors): TIM2 count and tick at the previous send
+// drive wheel velocity (CAN_Send_Sensors): DRIVE_QUAD_TIM count and tick at the previous send
 static uint16_t drive_prev_count = 0;
 static uint32_t drive_prev_tick = 0;
 static bool drive_prev_valid = false;
 volatile int16_t drive_omega_mrad_s = 0;
 
-// steering angle: AS5600 + BNO055 gyro + TIM3 quad, fused (steer_filter.h); started by the first
+// steering angle: AS5600 + BNO055 gyro + quad (STEER_QUAD_TIM), fused (steer_filter.h); started by the first
 // successful AS5600 read (magnet bit not checked for now), fed from i2c_poll and steer_poll
 SteerFilter steer_filter;
 
@@ -325,10 +325,10 @@ void uart_dbg_poll(void){
 	uart_dbg_pos = 0;
 }
 
-// Drive wheel angular velocity in milli-rad/s from the TIM2 count change since the previous call.
+// Drive wheel angular velocity in milli-rad/s from the DRIVE_QUAD_TIM count change since the previous call.
 // (int16_t) of the uint16 difference keeps a counter wrap (0 <-> 65535) a small signed step.
 static int16_t drive_omega_update(void){
-	uint16_t cnt = (uint16_t)__HAL_TIM_GET_COUNTER(&htim2);
+	uint16_t cnt = (uint16_t)__HAL_TIM_GET_COUNTER(&DRIVE_QUAD_TIM);
 	uint32_t now = HAL_GetTick();
 	float mrad_s = 0.0f;
 	if (drive_prev_valid && now != drive_prev_tick){
@@ -601,7 +601,7 @@ void steer_init(void){
 
 // one predict + quad update per ms (the filter skips the passes in between)
 void steer_poll(void){
-	steer_filter_step(&steer_filter, HAL_GetTick(), (uint16_t)__HAL_TIM_GET_COUNTER(&htim3));
+	steer_filter_step(&steer_filter, HAL_GetTick(), (uint16_t)__HAL_TIM_GET_COUNTER(&STEER_QUAD_TIM));
 }
 
 void uart_dbg_boot(bool can_ok){

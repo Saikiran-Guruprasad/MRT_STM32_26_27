@@ -11,7 +11,7 @@
   *  - quad is fused once per predict step (at most 1 kHz), not on every main-loop pass: the same
   *    reading fused thousands of times between two predicts counts as thousands of independent
   *    measurements and shrinks its variance to nothing, so the magnet would stop counting;
-  *  - the 16-bit TIM3 counter is unwrapped here, so its 65536 wrap (not a multiple of 16128)
+  *  - the 16-bit quad counter is unwrapped here, so its 65536 wrap (not a multiple of 16128)
   *    never jumps the angle; the test rig changed TIM3's period in CubeMX for that instead;
   *  - the filter starts from the first magnet reading (the rig started at 0 and waited 5 s);
   *  - quad is anchored to the magnet and re-anchored when they drift apart (slip, wrong sign);

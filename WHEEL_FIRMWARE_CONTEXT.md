@@ -47,8 +47,9 @@ Read this first. It is dense on purpose. Paths are relative to `Desktop/STM32` u
   - CH4 = drive; its DIR pin is PA4.
   - This pairing is unconfirmed; check it on the bench.
 - **Encoders:**
-  - TIM2: drive encoder, 10562.2 counts per wheel turn (28 × 377.22).
-  - TIM3: steering quad, 16128 counts per steering turn (28 × 19.2 × 30), 16-bit counter.
+  - Drive encoder on TIM3 (PA6/PA7), 10562.2 counts per wheel turn (28 × 377.22).
+  - Steering quad on TIM2 (PA0/PA1), 16128 counts per steering turn (28 × 19.2 × 30), handled as a 16-bit counter.
+  - Picked by `DRIVE_QUAD_TIM` / `STEER_QUAD_TIM` in `mobility_peripherals.h`. They were the other way round (drive TIM2, steering TIM3) until 2026-12-13, when the rover showed them swapped (seen on the right wheels); changed on all 8 wheel projects.
 - **ADC1** with circular DMA: `adc_buf[0]` = PB0 steering current, `adc_buf[1]` = PB1 drive current. The scales are 0, so the currents are sent as invalid.
 - **I2C1** with DMA: AS5600 (0x36) angle register 0x0E and status 0x0B (bit 5 = MD, magnet detected); BNO055 (0x28) gyro 0x14 and SYS_STATUS 0x39.
   - The read sequence runs every 10 ms, one DMA step per `i2c_poll()` call.
@@ -134,7 +135,7 @@ Read this first. It is dense on purpose. Paths are relative to `Desktop/STM32` u
 
 ## 8. Steering KF (`steer_filter.c`, from the zip)
 - **State:** theta (AS5600 counts, 0..4096, wrapped) and omega (counts/s), plus covariance p11, p12, p22.
-- **Predict, at most once per ms in `steer_filter_step(now, TIM3)`:**
+- **Predict, at most once per ms in `steer_filter_step(now, STEER_QUAD_TIM)`:**
   - F = [[1, dt], [0, 1 − dt/0.15]], Q = (q_theta, q_omega) × dt.
   - If dt > 50 ms, it counts as a stall, not elapsed time.
   - The quad update follows in the same step (once per ms, never every pass).
@@ -143,7 +144,7 @@ Read this first. It is dense on purpose. Paths are relative to `Desktop/STM32` u
   - The first reading seeds theta and anchors the quad offset.
   - If |quad − mag| > 114 counts, the quad is re-anchored, `slips` is counted, and a fault is held for 1 s.
 - **Gyro update** (`steer_filter_gyro`, only when BNO status = 5): H = [0, 1], R = r_gyro. Input: `gx × 0.0625 deg/s × 4096/360`.
-- **Quad update:** the TIM3 count is unwrapped through an int16 delta, scaled by 4096/16128, H = [1, 0], R = r_quad.
+- **Quad update:** the steering quad count is unwrapped through an int16 delta, scaled by 4096/16128, H = [1, 0], R = r_quad.
   - If the count hasn't changed for 3 s, the quad is not fused.
 - **Restarts:** if there is no mag reading for more than 200 ms, the filter restarts and is invalid until the next mag reading. Non-finite values also restart it. An R ≤ 0 is floored to 1.
 - **Output, in `steer_angle_e4_rad()`:**

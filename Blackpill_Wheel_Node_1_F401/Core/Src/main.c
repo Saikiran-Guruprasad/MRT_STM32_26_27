@@ -215,7 +215,7 @@ int main(void)
       iwdg_feed();      // only here: a stuck loop resets the board (motors off after reset)
 
       i2c_poll();
-      steer_poll(); // filter predict + TIM3 quad update, once per ms
+      steer_poll(); // filter predict + quad update, once per ms
       uart_dbg_poll();
 
       CAN_FaultInjectPoll(); // test option, empty unless CAN_FAULT_INJECT is 1

@@ -50,7 +50,7 @@
 //                            data0-1 drive current 0.01 A, data2-3 steer current 0.01 A (invalid while
 //                            the scale is 0), data4-5 drive velocity 0.001 rad/s (+ = forward),
 //                            data6-7 steering angle 0.0001 rad, -pi..pi, + = left, 0 = straight
-//                            (steer_filter: AS5600 + BNO055 gyro + TIM3 quad; invalid while the
+//                            (steer_filter: AS5600 + BNO055 gyro + quad; invalid while the
 //                            filter has no recent AS5600 reading)
 //   LIMIT_TYPE (10)          TX on change, DLC 2: [left, right], 1 = pressed
 #define SENSOR_INVALID ((int16_t)-32768)
@@ -60,7 +60,13 @@
 
 #define MAKE_ARBITRATION_ID(node, msg) (((node) << ID_SHIFT) | (msg))
 
-/* Drive wheel (TIM2 quadrature) ----------------------------------------------*/
+/* Quadrature encoders --------------------------------------------------------*/
+// The drive encoder comes in on TIM3 (PA6/PA7) and the steering quad on TIM2 (PA0/PA1) on the wheel
+// boards, swapped from the earlier firmware to match the rover wiring: swap back if that changes.
+#define DRIVE_QUAD_TIM htim3
+#define STEER_QUAD_TIM htim2
+
+/* Drive wheel ---------------------------------------------------------------*/
 // encoder counts per motor turn x motor turns per wheel turn, both from board_config.h
 #define DRIVE_COUNTS_PER_WHEEL_REV ((float)DRIVE_COUNTS_PER_MOTOR_REV * (float)DRIVE_GEAR_RATIO)
 #define AS5600_COUNTS_PER_REV 4096.0f
