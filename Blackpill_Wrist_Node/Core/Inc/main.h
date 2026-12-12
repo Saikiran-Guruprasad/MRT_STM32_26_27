@@ -61,8 +61,6 @@ void Error_Handler(void);
 /* Private defines -----------------------------------------------------------*/
 #define SPI_debug_Pin GPIO_PIN_14
 #define SPI_debug_GPIO_Port GPIOC
-#define I2C_debug_Pin GPIO_PIN_15
-#define I2C_debug_GPIO_Port GPIOC
 #define OUTB2_Pin GPIO_PIN_0
 #define OUTB2_GPIO_Port GPIOA
 #define OUTA2_Pin GPIO_PIN_1
@@ -81,10 +79,6 @@ void Error_Handler(void);
 #define CURR_SENS_OUTB1_GPIO_Port GPIOB
 #define CAN_CS_Pin GPIO_PIN_12
 #define CAN_CS_GPIO_Port GPIOB
-#define IMU_RST_Pin GPIO_PIN_8
-#define IMU_RST_GPIO_Port GPIOB
-#define IMU_INT_Pin GPIO_PIN_9
-#define IMU_INT_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
 

@@ -110,6 +110,22 @@
 #define MSG_IN_RXB1             0x02
 #define MSG_IN_BOTH_BUFFERS     0x03
 
+/* CANCTRL.REQOP / CANSTAT.OPMOD values */
+#define MCP2515_MODE_NORMAL     0x00
+#define MCP2515_MODE_SLEEP      0x20
+#define MCP2515_MODE_CONFIG     0x80
+
+#define MCP2515_TXB0D0          0x36    /* TX buffer 0 data byte 0 (free scratch register when TXB0 is unused) */
+
+/* mcp2515_init_stage: where the last MCP2515_Initialize()/CANSPI_Initialize() stopped */
+#define MCP2515_INIT_OK                  0
+#define MCP2515_INIT_FAIL_SPI_PERIPH     1  /* STM32 SPI peripheral not ready */
+#define MCP2515_INIT_FAIL_NO_CONFIG_MODE 2  /* after RESET, CANSTAT never read back as config mode: chip not answering */
+#define MCP2515_INIT_FAIL_READBACK       3  /* register write/read-back mismatches: unreliable SPI link */
+#define MCP2515_INIT_FAIL_CNF_READBACK   4  /* bit timing registers did not read back */
+#define MCP2515_INIT_FAIL_NORMAL_MODE    5  /* chip refused to enter normal mode */
+#define MCP2515_INIT_FAIL_FILTER_READBACK 6 /* mask/filter registers did not read back */
+
 typedef union{
   struct{
     unsigned RX0IF      : 1;
@@ -230,6 +246,11 @@ typedef struct{
   uint8_t tempEID8;
   uint8_t tempEID0;
 }id_reg_t;
+
+/* Diagnostics (see MCP2515.c) */
+extern volatile uint32_t mcp2515_spi_hal_errors;
+extern volatile uint32_t mcp2515_selftest_mismatches;
+extern volatile uint8_t  mcp2515_init_stage;
 
 /* Functions */
 bool MCP2515_Initialize(void);

@@ -57,7 +57,6 @@
 #define HEARTBEATED   0b00001  /* HEARTBEAT SENT */
 
 #define GRIPPER_PWM   0b10010  /* GRIPPER COMMAND TO BE RECEIVED */
-#define START_NODE    0b10100  /* NODE START COMMAND */
 
 #define MAKE_ARBITRATION_ID(node, msg) (((node) << 5) | (msg))
 
@@ -65,13 +64,19 @@
 #define sensor_data_msg      MAKE_ARBITRATION_ID(gripper, SENSOR_DATA)
 #define heartbeat_msg        MAKE_ARBITRATION_ID(gripper, HEARTBEAT)
 #define heartbeated_msg      MAKE_ARBITRATION_ID(gripper, HEARTBEATED)
-#define start_node_msg       MAKE_ARBITRATION_ID(gripper, START_NODE)
 #define sensor_check_msg     MAKE_ARBITRATION_ID(gripper, SENSORS_CHECK)
 
 /* Watchdog: if this many main-loop iterations pass with no CAN frame
- * received at all, assume the bus/supervisor is gone, zero the outputs,
- * and require a fresh start_node handshake before actuating again. */
+ * received at all, assume the bus/supervisor is gone and zero the outputs.
+ * The next gripper command drives them again. */
 #define CAN_FAILED_THRESHOLD       CAN_FAIL
+
+/* N20 stops if no gripper command arrives within this time. The servo is not
+ * affected and holds its last position. */
+#define CMD_TTL_MS                 200U
+
+/* How often to check for bus-off / retry a failed CAN init. */
+#define BUSOFF_CHECK_PERIOD_MS     200U
 
 /* Sensor telemetry (GripperEncoders equivalent) broadcast period. */
 #define SENSOR_BROADCAST_PERIOD_MS 50U
@@ -95,10 +100,6 @@
 /* Private variables ---------------------------------------------------------*/
 ADC_HandleTypeDef hadc1;
 DMA_HandleTypeDef hdma_adc1;
-
-I2C_HandleTypeDef hi2c1;
-DMA_HandleTypeDef hdma_i2c1_rx;
-DMA_HandleTypeDef hdma_i2c1_tx;
 
 SPI_HandleTypeDef hspi2;
 
@@ -136,14 +137,14 @@ uCAN_MSG tx_heartbeat;
 uCAN_MSG tx_sensor;
 
 volatile bool beat_pls = false;
-volatile uint8_t heartbeater = 0;
+volatile uint16_t heartbeater = 0;
 
-volatile bool start_node = false;
-volatile bool start_node_init = false;
 volatile uint32_t CAN_failed_counter = 0;
 
-bool CAN_checker = false;
+volatile bool CAN_checker = false;
 uint32_t lastSensorBroadcastTick = 0;
+uint32_t last_cmd_tick = 0;              /* time of the last gripper_command_msg */
+uint32_t last_bussoff_check_tick = 0;
 
 TIM_HandleTypeDef htim9;       /* servo, TIM9 CH2 on PA3 */
 static uint8_t n20_dir = 0;    /* current N20 direction, mirrors PA4 */
@@ -154,7 +155,6 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
 static void MX_ADC1_Init(void);
-static void MX_I2C1_Init(void);
 static void MX_SPI2_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_TIM3_Init(void);
@@ -164,6 +164,7 @@ static void MX_TIM1_Init(void);
 static void CAN_Heartbeat(void);
 static void CAN_Send_SensorData(void);
 static void CAN_Send_SensorCheck(void);
+static void Build_SensorFrame(void);
 static uint16_t cast_to_arbid(uint16_t id);
 static void delay_us(uint16_t us);
 static void ApplyGripperCommand(uint8_t motorByte, uint8_t servoByte, uint8_t dir);
@@ -206,7 +207,6 @@ int main(void)
   MX_GPIO_Init();
   MX_DMA_Init();
   MX_ADC1_Init();
-  MX_I2C1_Init();
   MX_SPI2_Init();
   MX_TIM2_Init();
   MX_TIM3_Init();
@@ -227,6 +227,12 @@ int main(void)
   HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
   HAL_Delay(100);
 
+  /* MCP2515 hardware acceptance filters: only the frames the main loop handles reach
+   * the RX buffers. Gripper command first (it gets RXB0). */
+  {
+    const uint16_t rx_ids[] = { gripper_command_msg, heartbeat_msg, sensor_check_msg };
+    CANSPI_SetRxFilters(rx_ids, sizeof(rx_ids) / sizeof(rx_ids[0]));
+  }
   CAN_checker = CANSPI_Initialize();
 
   HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
@@ -238,6 +244,8 @@ int main(void)
   __HAL_DMA_DISABLE_IT(hadc1.DMA_Handle, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
 
   lastSensorBroadcastTick = HAL_GetTick();
+  last_cmd_tick = HAL_GetTick();
+  last_bussoff_check_tick = HAL_GetTick();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -257,42 +265,27 @@ int main(void)
       HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET);
       n20_dir = 0;
       dcm1 = 0;
-      start_node = false;
     }
 
-    /* ---- start_node handshake ----
-     * Block here (blinking PC13) until the supervisor sends start_node_msg,
-     * or answer sensor_check_msg while waiting. */
-    if (!start_node)
+    /* ---- CAN bus-off recovery / retry of a failed boot-time init ---- */
+    if ((HAL_GetTick() - last_bussoff_check_tick) >= BUSOFF_CHECK_PERIOD_MS)
     {
-      HAL_Delay(500);
-      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
-      HAL_Delay(100);
-      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
-      HAL_Delay(100);
-      while (!CANSPI_Receive(&rx)) {}
-      if (cast_to_arbid(rx.frame.id) == start_node_msg)
+      last_bussoff_check_tick = HAL_GetTick();
+      if (!CAN_checker || CANSPI_isBussOff())
       {
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
-        HAL_Delay(100);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
-        HAL_Delay(100);
-        start_node = true;
-        start_node_init = true;
-        delay_us(50);
+        CAN_checker = CANSPI_Initialize();
       }
-      else if (cast_to_arbid(rx.frame.id) == sensor_check_msg)
-      {
-        CAN_Send_SensorCheck();
-      }
-      else if (start_node_init)
-      {
-        start_node = true;
-      }
+    }
+
+    /* ---- command TTL: no gripper command for CMD_TTL_MS -> stop the N20 (servo holds) ---- */
+    if ((HAL_GetTick() - last_cmd_tick) >= CMD_TTL_MS)
+    {
+      __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, 0);
+      dcm1 = 0;
     }
 
     /* ---- periodic sensor telemetry (GripperEncoders source) ---- */
-    if (start_node && (HAL_GetTick() - lastSensorBroadcastTick) >= SENSOR_BROADCAST_PERIOD_MS)
+    if ((HAL_GetTick() - lastSensorBroadcastTick) >= SENSOR_BROADCAST_PERIOD_MS)
     {
       lastSensorBroadcastTick = HAL_GetTick();
       CAN_Send_SensorData();
@@ -303,8 +296,9 @@ int main(void)
     {
       CAN_failed_counter = 0;
 
-      if (start_node && cast_to_arbid(rx.frame.id) == gripper_command_msg)
+      if (cast_to_arbid(rx.frame.id) == gripper_command_msg)
       {
+        last_cmd_tick = HAL_GetTick();
         ApplyGripperCommand(rx.frame.data0, rx.frame.data1,
                             (rx.frame.dlc >= 3 && rx.frame.data2) ? 1 : 0);
       }
@@ -315,7 +309,13 @@ int main(void)
         beat_pls = true;
         CAN_Heartbeat();
       }
+      else if (cast_to_arbid(rx.frame.id) == sensor_check_msg)
+      {
+        CAN_Send_SensorCheck();
+      }
     }
+
+    CANSPI_TxService();  /* heartbeat / sensor-check replies -> TXB2 */
 
     CAN_failed_counter++;
     delay_us(100);
@@ -431,40 +431,6 @@ static void MX_ADC1_Init(void)
 }
 
 /**
-  * @brief I2C1 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_I2C1_Init(void)
-{
-
-  /* USER CODE BEGIN I2C1_Init 0 */
-
-  /* USER CODE END I2C1_Init 0 */
-
-  /* USER CODE BEGIN I2C1_Init 1 */
-
-  /* USER CODE END I2C1_Init 1 */
-  hi2c1.Instance = I2C1;
-  hi2c1.Init.ClockSpeed = 100000;
-  hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
-  hi2c1.Init.OwnAddress1 = 0;
-  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
-  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
-  hi2c1.Init.OwnAddress2 = 0;
-  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
-  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
-  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN I2C1_Init 2 */
-
-  /* USER CODE END I2C1_Init 2 */
-
-}
-
-/**
   * @brief SPI2 Initialization Function
   * @param None
   * @retval None
@@ -569,18 +535,18 @@ static void MX_TIM2_Init(void)
   htim2.Instance = TIM2;
   htim2.Init.Prescaler = 0;
   htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 4999;
+  htim2.Init.Period = 65535;
   htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  sConfig.EncoderMode = TIM_ENCODERMODE_TI1;
+  sConfig.EncoderMode = TIM_ENCODERMODE_TI12;
   sConfig.IC1Polarity = TIM_ICPOLARITY_RISING;
   sConfig.IC1Selection = TIM_ICSELECTION_DIRECTTI;
   sConfig.IC1Prescaler = TIM_ICPSC_DIV1;
-  sConfig.IC1Filter = 0;
+  sConfig.IC1Filter = 8;
   sConfig.IC2Polarity = TIM_ICPOLARITY_RISING;
   sConfig.IC2Selection = TIM_ICSELECTION_DIRECTTI;
   sConfig.IC2Prescaler = TIM_ICPSC_DIV1;
-  sConfig.IC2Filter = 0;
+  sConfig.IC2Filter = 8;
   if (HAL_TIM_Encoder_Init(&htim2, &sConfig) != HAL_OK)
   {
     Error_Handler();
@@ -621,15 +587,15 @@ static void MX_TIM3_Init(void)
   htim3.Init.Period = 65535;
   htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  sConfig.EncoderMode = TIM_ENCODERMODE_TI1;
+  sConfig.EncoderMode = TIM_ENCODERMODE_TI12;
   sConfig.IC1Polarity = TIM_ICPOLARITY_RISING;
   sConfig.IC1Selection = TIM_ICSELECTION_DIRECTTI;
   sConfig.IC1Prescaler = TIM_ICPSC_DIV1;
-  sConfig.IC1Filter = 0;
+  sConfig.IC1Filter = 8;
   sConfig.IC2Polarity = TIM_ICPOLARITY_RISING;
   sConfig.IC2Selection = TIM_ICSELECTION_DIRECTTI;
   sConfig.IC2Prescaler = TIM_ICPSC_DIV1;
-  sConfig.IC2Filter = 0;
+  sConfig.IC2Filter = 8;
   if (HAL_TIM_Encoder_Init(&htim3, &sConfig) != HAL_OK)
   {
     Error_Handler();
@@ -666,9 +632,9 @@ static void MX_TIM5_Init(void)
 
   /* USER CODE END TIM5_Init 1 */
   htim5.Instance = TIM5;
-  htim5.Init.Prescaler = 71;
+  htim5.Init.Prescaler = 575;
   htim5.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim5.Init.Period = 999;
+  htim5.Init.Period = 255;
   htim5.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim5.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim5) != HAL_OK)
@@ -716,16 +682,9 @@ static void MX_DMA_Init(void)
 {
 
   /* DMA controller clock enable */
-  __HAL_RCC_DMA1_CLK_ENABLE();
   __HAL_RCC_DMA2_CLK_ENABLE();
 
   /* DMA interrupt init */
-  /* DMA1_Stream0_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Stream0_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Stream0_IRQn);
-  /* DMA1_Stream1_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Stream1_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Stream1_IRQn);
   /* DMA2_Stream0_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA2_Stream0_IRQn, 0, 0);
   HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
@@ -750,23 +709,23 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13|SPI_debug_Pin|I2C_debug_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13|SPI_debug_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, DIR1_Pin|DIR2_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, DIR1_Pin|DIR2_Pin|GPIO_PIN_8, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, CAN_CS_Pin|IMU_RST_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(CAN_CS_GPIO_Port, CAN_CS_Pin, GPIO_PIN_SET);
 
-  /*Configure GPIO pins : PC13 SPI_debug_Pin I2C_debug_Pin */
-  GPIO_InitStruct.Pin = GPIO_PIN_13|SPI_debug_Pin|I2C_debug_Pin;
+  /*Configure GPIO pins : PC13 SPI_debug_Pin */
+  GPIO_InitStruct.Pin = GPIO_PIN_13|SPI_debug_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : DIR1_Pin DIR2_Pin */
-  GPIO_InitStruct.Pin = DIR1_Pin|DIR2_Pin;
+  /*Configure GPIO pins : DIR1_Pin DIR2_Pin PA8 */
+  GPIO_InitStruct.Pin = DIR1_Pin|DIR2_Pin|GPIO_PIN_8;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -774,22 +733,16 @@ static void MX_GPIO_Init(void)
 
   /*Configure GPIO pins : PB2 PB10 */
   GPIO_InitStruct.Pin = GPIO_PIN_2|GPIO_PIN_10;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING_FALLING;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
+  GPIO_InitStruct.Pull = GPIO_PULLDOWN;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : CAN_CS_Pin IMU_RST_Pin */
-  GPIO_InitStruct.Pin = CAN_CS_Pin|IMU_RST_Pin;
+  /*Configure GPIO pin : CAN_CS_Pin */
+  GPIO_InitStruct.Pin = CAN_CS_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
-
-  /*Configure GPIO pin : IMU_INT_Pin */
-  GPIO_InitStruct.Pin = IMU_INT_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(IMU_INT_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(CAN_CS_GPIO_Port, &GPIO_InitStruct);
 
   /* EXTI interrupt init*/
   HAL_NVIC_SetPriority(EXTI2_IRQn, 0, 0);
@@ -883,6 +836,15 @@ static void ApplyGripperCommand(uint8_t motorByte, uint8_t servoByte, uint8_t di
   */
 static void CAN_Send_SensorData(void)
 {
+  Build_SensorFrame();
+  CANSPI_TransmitMailbox(CANSPI_TXB0, &tx_sensor);  /* periodic: always TXB0 */
+}
+
+/**
+  * @brief  Fills tx_sensor with the current encoder/current-sense readings.
+  */
+static void Build_SensorFrame(void)
+{
   uint32_t quad1 = __HAL_TIM_GET_COUNTER(&htim2);
   uint32_t quad2 = __HAL_TIM_GET_COUNTER(&htim3);
 
@@ -894,16 +856,15 @@ static void CAN_Send_SensorData(void)
   tx_sensor.frame.data2 = (uint8_t)(adc_buf[0] & 0xFFU);
   tx_sensor.frame.data3 = (uint8_t)(adc_buf[1] & 0xFFU);
   tx_sensor.frame.data4 = 0;                 /* up_check - no status bits defined */
-  CANSPI_Transmit(&tx_sensor);
 }
 
 /**
-  * @brief  Replies to a sensor_check_msg received while still waiting on
-  *         the start_node handshake, by reporting current sensor values.
+  * @brief  Replies to a sensor_check_msg by reporting current sensor values.
   */
 static void CAN_Send_SensorCheck(void)
 {
-  CAN_Send_SensorData();
+  Build_SensorFrame();
+  CANSPI_Transmit(&tx_sensor);  /* event reply: queued for TXB2 */
 }
 
 /**
@@ -915,8 +876,9 @@ static void CAN_Heartbeat(void)
   {
     tx_heartbeat.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
     tx_heartbeat.frame.id = heartbeated_msg;
-    tx_heartbeat.frame.dlc = 1;
-    tx_heartbeat.frame.data0 = heartbeater;
+    tx_heartbeat.frame.dlc = 2;
+    tx_heartbeat.frame.data0 = heartbeater & 0xFF;         /* LSB */
+    tx_heartbeat.frame.data1 = (heartbeater >> 8) & 0xFF;  /* MSB */
     beat_pls = false;
     CANSPI_Transmit(&tx_heartbeat);
   }

@@ -57,7 +57,9 @@ UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
 static uint32_t last_sensors_tick = 0;
-static uint32_t last_bussoff_check_tick = 0;
+static uint32_t last_can_health_tick = 0;  // last MCP2515 health check / recovery attempt
+static uint32_t last_can_recover_tick = 0; // last successful runtime recovery (SPI_debug LED blink)
+static bool can_recovered_once = false;
 volatile bool iwdg_reset_seen = false; // last reset came from the watchdog (Live Expressions)
 /* USER CODE END PV */
 
@@ -186,7 +188,7 @@ int main(void)
 //
 //  HAL_Delay(1000);
 
-  last_bussoff_check_tick = HAL_GetTick();
+  last_can_health_tick = HAL_GetTick();
   last_sensors_tick = HAL_GetTick();
   last_motors_tick = HAL_GetTick();
   i2c_seq_sync();
@@ -216,13 +218,25 @@ int main(void)
       steer_poll(); // filter predict + TIM3 quad update, once per ms
       uart_dbg_poll();
 
-      if (HAL_GetTick() - last_bussoff_check_tick >= BUSOFF_CHECK_PERIOD_MS){
-    	  last_bussoff_check_tick = HAL_GetTick();
-    	  if (!CAN_checker || CANSPI_isBussOff()){
-    		  motors_stop(); // no commands can arrive while the MCP2515 is re-initialised
-    		  CAN_checker = CANSPI_Initialize(); // also retries a failed boot-time init
-    		  can_init_attempts++;
-    		  if (CAN_checker) CAN_FlushRx();
+      CAN_FaultInjectPoll(); // test option, empty unless CAN_FAULT_INJECT is 1
+
+      // MCP2515 health: one SPI read every CAN_HEALTH_PERIOD_MS. A reset / wrong mode / bus-off /
+      // dead SPI / un-ACKed TX -> fast re-init (~1-2 ms). The motors keep their last command: the
+      // COMMAND_TIMEOUT_MS check below still stops them if no new MOTORS frame arrives. While the
+      // chip doesn't answer at all (or the boot-time init failed), retry every CAN_RECOVER_RETRY_MS.
+      {
+    	  uint32_t now = HAL_GetTick();
+    	  uint32_t period = CAN_checker ? CAN_HEALTH_PERIOD_MS : CAN_RECOVER_RETRY_MS;
+    	  if (now - last_can_health_tick >= period){
+    		  last_can_health_tick = now;
+    		  if (!CAN_checker || CANSPI_HealthCheck() != CANSPI_HEALTH_OK){
+    			  CAN_checker = CANSPI_Recover();
+    			  can_init_attempts++;
+    			  if (CAN_checker){
+    				  last_can_recover_tick = HAL_GetTick();
+    				  can_recovered_once = true;
+    			  }
+    		  }
     	  }
       }
 
@@ -243,7 +257,13 @@ int main(void)
   	  steer_soft_limit_poll(); // +-STEER_SOFT_LIMIT_DEG from the calibrated front
 
   	  HAL_GPIO_WritePin(I2C_debug_GPIO_Port, I2C_debug_Pin, i2c_sensors_ok() ? GPIO_PIN_SET : GPIO_PIN_RESET); // I2C_debug: high = BNO055 up + AS5600 answering (magnet bit not checked)
-  	  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_14, CAN_checker ? GPIO_PIN_SET : GPIO_PIN_RESET); // SPI_debug: high = MCP2515 verified and in normal mode
+  	  // SPI_debug: high = MCP2515 passed its last health check (refreshed every CAN_HEALTH_PERIOD_MS);
+  	  // dark while it is down, and for CAN_LED_RECOVER_OFF_MS after each recovery (a visible blink)
+  	  {
+  		  bool led_on = CAN_checker &&
+  				  (!can_recovered_once || HAL_GetTick() - last_can_recover_tick >= CAN_LED_RECOVER_OFF_MS);
+  		  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_14, led_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  	  }
 
   	  CAN_ProcessRx();
   	  CANSPI_TxService(); // heartbeat / sensor-check / limit-switch frames -> TXB1/TXB2
@@ -376,7 +396,7 @@ static void MX_I2C1_Init(void)
 
   /* USER CODE END I2C1_Init 1 */
   hi2c1.Instance = I2C1;
-  hi2c1.Init.ClockSpeed = 100000;
+  hi2c1.Init.ClockSpeed = 50000;
   hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
   hi2c1.Init.OwnAddress1 = 0;
   hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
@@ -389,6 +409,7 @@ static void MX_I2C1_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN I2C1_Init 2 */
+  i2c_apply_filters(); // analog + digital noise filters (FLTR); re-applied after every bus recovery
 
   /* USER CODE END I2C1_Init 2 */
 

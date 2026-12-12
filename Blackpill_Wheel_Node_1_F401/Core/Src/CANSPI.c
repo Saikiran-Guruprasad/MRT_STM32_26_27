@@ -23,6 +23,8 @@
 #include "CANSPI.h"
 #include "MCP2515.h"
 
+extern SPI_HandleTypeDef hspi2;
+
 /** Local Function Prototypes */
 static uint32_t convertReg2ExtendedCANid(uint8_t tempRXBn_EIDH, uint8_t tempRXBn_EIDL, uint8_t tempRXBn_SIDH, uint8_t tempRXBn_SIDL);
 static uint32_t convertReg2StandardCANid(uint8_t tempRXBn_SIDH, uint8_t tempRXBn_SIDL) ;
@@ -109,8 +111,127 @@ bool CANSPI_SetRxFilters(const uint16_t *ids, uint8_t count)
   return true;
 }
 
-/* Initialize CAN */
+static bool canspi_init(bool full_selftest);
+static uint8_t txb0StuckCount = 0;  /* consecutive SENSORS sends that found TXB0 still pending */
+
+/* Initialize CAN (boot): full 64-pattern SPI self-test */
 bool CANSPI_Initialize(void)
+{
+  return canspi_init(true);
+}
+
+/* ---- Health check and fast recovery -------------------------------------------
+ * The MCP2515 has no reset or under-voltage flag: after a supply dip / RESET-pin glitch it just
+ * comes back with every register at its default (configuration mode, CNF1-3 = 0, filters 0,
+ * EFLG 0) and silently stops transmitting, receiving and ACKing. A garbled SPI write can also
+ * put it in listen-only / loopback / sleep. Neither shows in EFLG, so bus-off alone can't see it.
+ * CANSPI_HealthCheck() reads CNF3, CNF2, CNF1, CANINTE, CANINTF, EFLG, CANSTAT in ONE SPI
+ * transaction (0x28..0x2E; CANSTAT is mirrored at every 0xXE address) and checks:
+ *   CNF1-3 = configured bit timing (CNF2 0x91 is the sentinel: 0x00 after a reset or with MISO
+ *   stuck low, 0xFF with MISO stuck high), OPMOD = normal, EFLG.TXBO = 0,
+ *   and TXB0 not left un-ACKed for CANSPI_TX_STUCK_LIMIT sends in a row. */
+#define HEALTH_READ_LEN 7u
+volatile uint32_t canspi_health_fail[CANSPI_HEALTH_REASONS] = { 0 }; /* confirmed failures per reason */
+volatile uint32_t canspi_health_glitches = 0;  /* a bad read that read back fine at once (SPI noise) */
+volatile uint8_t  canspi_health_first[CANSPI_HEALTH_SNAP_LEN] = { 0 }; /* first confirmed failure */
+volatile uint8_t  canspi_health_last[CANSPI_HEALTH_SNAP_LEN] = { 0 };  /* latest confirmed failure */
+volatile uint8_t  canspi_health_last_reason = CANSPI_HEALTH_OK;
+volatile uint32_t canspi_recover_count = 0;    /* successful runtime re-inits */
+volatile uint32_t canspi_recover_fail = 0;     /* CANSPI_Recover() calls that gave up */
+static bool healthFirstSaved = false;
+static uint32_t spiErrorsAtLastRecover = 0;
+
+static uint8_t healthClassify(const uint8_t r[HEALTH_READ_LEN])
+{
+  bool all00 = true, allFF = true;
+  for (uint8_t i = 0; i < HEALTH_READ_LEN; i++)
+  {
+    if (r[i] != 0x00) all00 = false;
+    if (r[i] != 0xFF) allFF = false;
+  }
+  if (all00 || allFF)                        /* after a real reset CANSTAT is 0x80, so this is no reset */
+    return CANSPI_HEALTH_SPI_DEAD;
+  if ((r[0] & 0xC7) != CAN_CNF3)             /* CNF3 bits 5:3 are unimplemented */
+    return CANSPI_HEALTH_CONFIG_LOST;
+  if (r[1] != CAN_CNF2 || r[2] != CAN_CNF1)
+    return CANSPI_HEALTH_CONFIG_LOST;
+  if ((r[6] & MCP2515_MODE_MASK) != MCP2515_MODE_NORMAL)
+    return CANSPI_HEALTH_MODE;
+  if (r[5] & 0x20)                           /* EFLG.TXBO */
+    return CANSPI_HEALTH_BUSOFF;
+  return CANSPI_HEALTH_OK;
+}
+
+static void healthRecord(uint8_t reason, const uint8_t r[HEALTH_READ_LEN])
+{
+  uint8_t snap[CANSPI_HEALTH_SNAP_LEN];
+  for (uint8_t i = 0; i < HEALTH_READ_LEN; i++)
+    snap[i] = r[i];
+  snap[7] = MCP2515_ReadByte(MCP2515_TEC);
+  snap[8] = MCP2515_ReadByte(MCP2515_REC);
+  for (uint8_t i = 0; i < CANSPI_HEALTH_SNAP_LEN; i++)
+  {
+    canspi_health_last[i] = snap[i];
+    if (!healthFirstSaved)
+      canspi_health_first[i] = snap[i];
+  }
+  healthFirstSaved = true;
+  canspi_health_last_reason = reason;
+  if (reason < CANSPI_HEALTH_REASONS)
+    canspi_health_fail[reason]++;
+}
+
+uint8_t CANSPI_HealthCheck(void)
+{
+  uint8_t r[HEALTH_READ_LEN];
+  uint8_t reason;
+
+  MCP2515_ReadSequence(MCP2515_CNF3, r, HEALTH_READ_LEN);
+  reason = healthClassify(r);
+  if (reason != CANSPI_HEALTH_OK)
+  {
+    /* one immediate re-read: a single noisy SPI read must not cost a re-init */
+    MCP2515_ReadSequence(MCP2515_CNF3, r, HEALTH_READ_LEN);
+    reason = healthClassify(r);
+    if (reason == CANSPI_HEALTH_OK)
+      canspi_health_glitches++;
+  }
+
+  /* registers fine but our periodic frame is never ACKed (oscillator / transceiver trouble) */
+  if (reason == CANSPI_HEALTH_OK && txb0StuckCount >= CANSPI_TX_STUCK_LIMIT)
+    reason = CANSPI_HEALTH_TX_STUCK;
+
+  if (reason != CANSPI_HEALTH_OK)
+    healthRecord(reason, r);
+  return reason;
+}
+
+/* Fast runtime re-init (~1-2 ms when the chip answers): RESET, 2-pattern SPI check, masks,
+ * filters, bit timing, normal mode. Up to CANSPI_RECOVER_TRIES attempts right away; the STM32
+ * SPI peripheral is re-initialised first if HAL SPI errors were counted since the last recovery.
+ * It does not touch the motors or the RX path: the RESET empties the RX buffers anyway. */
+bool CANSPI_Recover(void)
+{
+  for (uint8_t attempt = 0; attempt < CANSPI_RECOVER_TRIES; attempt++)
+  {
+    if (mcp2515_spi_hal_errors != spiErrorsAtLastRecover || HAL_SPI_GetState(&hspi2) != HAL_SPI_STATE_READY)
+    {
+      MCP2515_SpiReinit();
+      spiErrorsAtLastRecover = mcp2515_spi_hal_errors;
+    }
+    if (canspi_init(false))
+    {
+      canspi_recover_count++;
+      return true;
+    }
+    if (mcp2515_init_stage == MCP2515_INIT_FAIL_NO_CONFIG_MODE)
+      break; /* chip not answering at all: don't burn more 10 ms mode timeouts now, retry later */
+  }
+  canspi_recover_fail++;
+  return false;
+}
+
+static bool canspi_init(bool full_selftest)
 {
   /* filter register addresses in RXF0..RXF5 order (RXF0-1 -> RXB0, RXF2-5 -> RXB1) */
   static const uint8_t filterAddr[CANSPI_MAX_RX_FILTERS] = {
@@ -125,9 +246,10 @@ bool CANSPI_Initialize(void)
   txEventCount = 0;
   txbBusy[1] = false;
   txbBusy[2] = false;
+  txb0StuckCount = 0;
 
   /* Intialize MCP2515, check SPI */
-  if(!MCP2515_Initialize())
+  if(!MCP2515_Initialize(full_selftest))
   {
     return false;
   }
@@ -278,8 +400,14 @@ uint8_t CANSPI_TransmitMailbox(uint8_t txb, uCAN_MSG *tempCanMsg)
   if (txbPending(txb))
   {
     canspi_tx_replaced++;
+    if (txb0StuckCount < 0xFF)
+      txb0StuckCount++;  /* previous frame never ACKed: counted for CANSPI_HealthCheck() */
     if (!txbAbort(txb))
       return 0;
+  }
+  else
+  {
+    txb0StuckCount = 0;
   }
 
   txbLoad(txb, tempCanMsg);

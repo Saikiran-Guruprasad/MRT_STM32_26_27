@@ -35,6 +35,9 @@
 #define I2C_SEQ_PERIOD_MS 10    // one AS5600 + BNO055 read sequence every 10 ms
 #define I2C_STEP_TIMEOUT_MS 20  // a single DMA read taking longer than this = bus stuck -> recover
 #define BNO_RETRY_MS 1000       // re-init the BNO055 this often while it isn't responding
+// I2C1 runs at 50 kHz (main.c MX_I2C1_Init + .ioc). Digital noise filter in tPCLK1 units (0..15):
+// 8 x 27.8 ns at 36 MHz = ~220 ns spike rejection (i2c_apply_filters)
+#define I2C_DIGITAL_FILTER 8
 
 #define UART_DBG_PERIOD_MS 100  // IMU debug line on USART1 (PA9 TX, 115200 8N1) at 10 Hz
 
@@ -70,7 +73,17 @@
 /* Timing --------------------------------------------------------------------*/
 // BOARD_PERIOD_MS (sensors), COMMAND_TIMEOUT_MS (motors stop), RESTARTED_HOLD_MS: board_config.h
 #define CAN_RX_MAX_PER_PASS 8  // CAN_ProcessRx drains at most this many frames per main-loop pass
-#define BUSOFF_CHECK_PERIOD_MS 200
+// MCP2515 health: one 7-register SPI read every CAN_HEALTH_PERIOD_MS (catches a chip reset, a
+// corrupted mode, bus-off, dead SPI, un-ACKed TX); a failed check -> CANSPI_Recover() at once.
+// After a failed recovery (chip not answering) the next attempt waits CAN_RECOVER_RETRY_MS.
+#define CAN_HEALTH_PERIOD_MS 10
+#define CAN_RECOVER_RETRY_MS 100
+#define CAN_LED_RECOVER_OFF_MS 200 // SPI_debug LED goes dark this long after each recovery (visible blink)
+// Test only: 1 = every CAN_FAULT_INJECT_PERIOD_MS break the MCP2515 on purpose, alternating a
+// RESET (like a brown-out) and listen-only mode (like a garbled SPI write), to prove recovery
+// on the bench without the motor. Must be 0 in normal use.
+#define CAN_FAULT_INJECT 0
+#define CAN_FAULT_INJECT_PERIOD_MS 2000
 
 #define DEBOUNCE_TIME 20 //in ms
 // software steering limit, degrees either side of the calibrated front (STEER_ZERO)
@@ -107,6 +120,7 @@ extern SteerFilter steer_filter;            // steering angle filter (Live Expre
 /* Functions -----------------------------------------------------------------*/
 // I2C / sensors
 void i2c_bus_recover(void);
+void i2c_apply_filters(void); // I2C1 analog + digital noise filter; after every HAL_I2C_Init
 void imu_boot_init(uint32_t timeout_ms);
 void i2c_seq_sync(void);
 void i2c_poll(void);
@@ -128,7 +142,8 @@ void CAN_Heartbeat(void);
 void heartbeat_led_poll(void); // every main-loop pass: ends a heartbeat LED pulse (PC13)
 void CAN_ProcessRx(void);
 void CAN_ConfigFilters(void);
-void CAN_FlushRx(void);     // discard frames already waiting in the MCP2515 (end of boot, after a re-init)
+void CAN_FlushRx(void);     // discard frames already waiting in the MCP2515 (end of boot only)
+void CAN_FaultInjectPoll(void); // does nothing unless CAN_FAULT_INJECT is 1
 
 // motors / limit switches
 void motors_stop(void);

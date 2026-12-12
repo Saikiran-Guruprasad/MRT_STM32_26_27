@@ -16,7 +16,7 @@
 #define BOARD_PLACEHOLDER 1     /* not in the generated header */
 
 #define BOARD_NAME "fr"
-#define CONFIG_HASH (0xb76e)
+#define CONFIG_HASH (0xb76c)
 #define PROTOCOL_VERSION (1)
 #define NODE_ID (1)
 #define ID_SHIFT (5)

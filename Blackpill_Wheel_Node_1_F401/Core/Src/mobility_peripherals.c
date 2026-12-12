@@ -5,6 +5,7 @@
   */
 #include "mobility_peripherals.h"
 #include <stdio.h>
+#include "MCP2515.h" // CAN_FaultInjectPoll (test option)
 
 /* State ---------------------------------------------------------------------*/
 // the sequence is stepped from the main loop (i2c_poll); the DMA callbacks only raise these flags
@@ -21,10 +22,23 @@ uint8_t angle_buf[2], angvel_buf[2];
 volatile bool bno_ok = false;  // BNO055 answered with CHIP_ID 0xA0 and is in NDOF, drives PC15
 volatile bool as_ok = false;   // AS5600 answered in the last round (a missing one is skipped)
 volatile uint32_t i2c_err_count = 0; // bus faults that needed a recovery (not plain NACKs)
+// Per-sensor / per-cause I2C failure diagnostics (Live Expressions). Captured in i2c_step_failed()
+// BEFORE i2c_bus_recover(), whose HAL_I2C_Init() clears hi2c1.ErrorCode.
+volatile uint32_t i2c_fail_as = 0, i2c_fail_bno = 0;   // failed read steps per device
+volatile uint32_t i2c_nack_as = 0, i2c_nack_bno = 0;   // of those: plain NACK only (HAL_I2C_ERROR_AF)
+volatile uint32_t i2c_timeout_count = 0; // step not finished after I2C_STEP_TIMEOUT_MS (data phase hung;
+                                         // also how BERR/ARLO in the DMA phase show up: the I2C1 ER IRQ is off)
+volatile uint32_t i2c_start_fail = 0;    // HAL_I2C_Mem_Read_DMA returned HAL_ERROR (address/register phase)
+volatile uint32_t i2c_start_busy = 0;    // HAL_I2C_Mem_Read_DMA returned HAL_BUSY (bus BUSY flag stuck)
+volatile uint32_t i2c_last_err_code = 0; // hi2c1.ErrorCode of the latest failure (bits: 1 BERR, 2 ARLO, 4 AF, 8 OVR, 0x10 DMA, 0x20 TIMEOUT)
+volatile uint8_t  i2c_last_fail_state = 0; // i2c_state of the latest failure (1 AS_STATUS, 2 AS_ANGLE, 3 BNO_STATUS, 4 BNO_ANGVEL)
+volatile uint8_t  i2c_last_fail_dev = 0;   // 7-bit address of the latest failure: 0x36 AS5600, 0x28 BNO055
+volatile uint32_t i2c_recover_count = 0; // i2c_bus_recover() calls (9 clocks + STOP + re-init)
+volatile uint32_t bno_reinit_tries = 0, bno_reinit_ok = 0; // background BNO055 re-inits while it is down
 
 // UART debug: one text line is formatted every UART_DBG_PERIOD_MS and pushed out a byte at a time
 // from the main loop (no USART1 IRQ/DMA configured), so it never blocks motor/CAN handling
-static char uart_dbg_buf[160]; // longest line ~125 characters
+static char uart_dbg_buf[192]; // longest line ~150 characters
 static uint16_t uart_dbg_len = 0, uart_dbg_pos = 0;
 static uint32_t last_uart_dbg_tick = 0;
 
@@ -116,7 +130,18 @@ void i2c_bus_recover(void){
 	HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET); i2c_gpio_delay();
 	HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_SET); i2c_gpio_delay();
 	HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_SET); i2c_gpio_delay();
+	i2c_recover_count++;
 	if (HAL_I2C_Init(&hi2c1) != HAL_OK) i2c_err_count++; // no Error_Handler at run time; retried on the next fault
+	else i2c_apply_filters(); // HAL_I2C_Init's software reset clears the filter register too
+}
+
+// I2C1 noise filters: analog filter on (default, made explicit) + digital filter of
+// I2C_DIGITAL_FILTER x tPCLK1 (8 x 27.8 ns = ~220 ns at 36 MHz): spikes shorter than that on
+// SCL/SDA are ignored instead of being taken as clock edges or START/STOP (BERR / ARLO).
+// Every edge is seen ~220 ns later, negligible against the 10 us half-period at 50 kHz.
+void i2c_apply_filters(void){
+	if (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) != HAL_OK) i2c_err_count++;
+	if (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, I2C_DIGITAL_FILTER) != HAL_OK) i2c_err_count++;
 }
 
 // Blocking BNO055 bring-up: wait for CHIP_ID (the chip needs ~650 ms after power-up), then NDOF.
@@ -167,6 +192,15 @@ static HAL_StatusTypeDef i2c_start_step(I2C_SeqState st){
 // the bus idle, so only a stuck bus (BUSY / timeout) or a real bus error gets a recovery.
 // A missing AS5600 just skips to the BNO055; a failing BNO055 ends the round and is re-inited later.
 static I2C_SeqState i2c_step_failed(bool stuck){
+	// diagnostics first: i2c_bus_recover() below wipes hi2c1.ErrorCode
+	bool is_as = (i2c_state == I2C_AS_STATUS || i2c_state == I2C_AS_ANGLE);
+	bool nack_only = !stuck && hi2c1.ErrorCode == HAL_I2C_ERROR_AF;
+	i2c_last_err_code = hi2c1.ErrorCode;
+	i2c_last_fail_state = (uint8_t)i2c_state;
+	i2c_last_fail_dev = is_as ? 0x36 : 0x28;
+	if (is_as){ i2c_fail_as++; if (nack_only) i2c_nack_as++; }
+	else { i2c_fail_bno++; if (nack_only) i2c_nack_bno++; }
+
 	if (stuck || (hi2c1.ErrorCode & ~HAL_I2C_ERROR_AF)){
 		i2c_err_count++;
 		i2c_bus_recover();
@@ -190,7 +224,9 @@ void i2c_poll(void){
 	if (i2c_state == I2C_IDLE){
 		if (!bno_ok && now - bno_retry_tick >= BNO_RETRY_MS){
 			bno_retry_tick = now;
+			bno_reinit_tries++;
 			bno_ok = bno_init(0); // single attempt, ~50 ms worst case
+			if (bno_ok) bno_reinit_ok++;
 		}
 		if (now - i2c_seq_tick < I2C_SEQ_PERIOD_MS) return;
 		i2c_seq_tick = now;
@@ -200,16 +236,24 @@ void i2c_poll(void){
 	if (!i2c_in_flight){
 		// after a NACK the HAL aborts the RX DMA; wait for that abort to finish before the next start
 		if (hi2c1.hdmarx->State != HAL_DMA_STATE_READY){
-			if (now - i2c_step_tick >= I2C_STEP_TIMEOUT_MS) i2c_state = i2c_step_failed(true);
+			if (now - i2c_step_tick >= I2C_STEP_TIMEOUT_MS){
+				i2c_timeout_count++; // the RX DMA abort after a NACK never finished
+				i2c_state = i2c_step_failed(true);
+			}
 			return;
 		}
 		HAL_StatusTypeDef st = i2c_start_step(i2c_state);
 		if (st == HAL_OK) i2c_in_flight = true;
-		else i2c_state = i2c_step_failed(st == HAL_BUSY);
+		else {
+			if (st == HAL_BUSY) i2c_start_busy++;
+			else i2c_start_fail++;
+			i2c_state = i2c_step_failed(st == HAL_BUSY);
+		}
 		return;
 	}
 
 	if (i2c_step_err || (!i2c_step_done && now - i2c_step_tick >= I2C_STEP_TIMEOUT_MS)){
+		if (!i2c_step_err) i2c_timeout_count++;
 		i2c_in_flight = false;
 		i2c_state = i2c_step_failed(!i2c_step_err);
 		return;
@@ -269,11 +313,13 @@ void uart_dbg_poll(void){
 	bool kf_ok = !steer_filter_fault(&steer_filter, last_uart_dbg_tick);
 	int n = snprintf(uart_dbg_buf, sizeof(uart_dbg_buf),
 			"IMU ok=%u sys=%u gx_raw=%d gx_mdps=%ld | AS ok=%u st=0x%02X ang=%u"
-			" | KF ok=%u th=%u slip=%lu | i2c_err=%lu\r\n",
+			" | KF ok=%u th=%u slip=%lu | i2c_err=%lu nack=%lu to=%lu | canrec=%lu why=%u\r\n",
 			bno_ok ? 1u : 0u, (unsigned)status_bn, gx, (long)gx * 125 / 2,
 			as_ok ? 1u : 0u, (unsigned)status_as, (unsigned)ang,
 			kf_ok ? 1u : 0u, (unsigned)(steer_filter.theta + 0.5f), (unsigned long)steer_filter.slips,
-			(unsigned long)i2c_err_count);
+			(unsigned long)i2c_err_count, (unsigned long)(i2c_nack_as + i2c_nack_bno),
+			(unsigned long)i2c_timeout_count,
+			(unsigned long)canspi_recover_count, (unsigned)canspi_health_last_reason);
 	if (n < 0) return;
 	uart_dbg_len = (n < (int)sizeof(uart_dbg_buf)) ? n : sizeof(uart_dbg_buf) - 1;
 	uart_dbg_pos = 0;
@@ -577,6 +623,23 @@ void CAN_FlushRx(void){
 	for (int i = 0; i < CAN_RX_MAX_PER_PASS && CANSPI_messagesInBuffer(); i++){
 		(void)CANSPI_Receive(&rx);
 	}
+}
+
+// Test only (CAN_FAULT_INJECT 1): break the MCP2515 every CAN_FAULT_INJECT_PERIOD_MS, alternating
+// a RESET instruction (same end state as a brown-out: config mode, registers at default) and
+// a CANCTRL write to listen-only (same as a garbled SPI write). The health check must catch
+// both within CAN_HEALTH_PERIOD_MS and CANSPI_Recover() must bring the node back.
+void CAN_FaultInjectPoll(void){
+#if CAN_FAULT_INJECT
+	static uint32_t last = 0;
+	static bool reset_next = true;
+	uint32_t now = HAL_GetTick();
+	if (now - last < CAN_FAULT_INJECT_PERIOD_MS) return;
+	last = now;
+	if (reset_next) MCP2515_Reset();
+	else MCP2515_WriteByte(MCP2515_CANCTRL, 0x60); // REQOP 011 = listen-only
+	reset_next = !reset_next;
+#endif
 }
 
 // contract duty (+-MOTORS_RAW_MAX) -> TIM5 compare 0..255 (ARR 255): full command = full duty

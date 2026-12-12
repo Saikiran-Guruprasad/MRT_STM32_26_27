@@ -48,6 +48,7 @@ extern volatile uint32_t last_cmd_tick;
 void CAN_Send_QuadFrame(void);
 void CAN_Heartbeat(void);
 void CAN_ProcessRx(void);
+void CAN_ConfigFilters(void);
 
 // motors
 void motors_stop(void);

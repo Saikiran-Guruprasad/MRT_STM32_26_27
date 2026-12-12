@@ -17,3 +17,12 @@ build/
 .project
 .cproject
 *.launch
+
+# Toolchain, IDE workspace, installers and archives (not code)
+STM32CubeIDE_1.17.0/
+.metadata/
+*.exe.zip
+*.zip
+*.lnk
+# older CEUX copy of the F401 projects (stmcodes_.zip extracted)
+stmcodes_/
