@@ -12,6 +12,7 @@
 // protocol version, frame types, timings and this board's calibration. Everything shared with ROS
 // comes from there; the only difference between the FR / FL / BR / BL builds is this file.
 #include "board_config.h"
+#include "steer_filter.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -23,9 +24,6 @@
 #define AS_STATUS_REG 0x0B
 #define ANG_VEL 0x14
 #define BN_STATUS_REG 0x39
-// BNO055 gyro Y,Z (GYR_DATA_X is ANG_VEL above) and accelerometer X,Y,Z: 2 bytes/axis, LSB first
-#define GYR_DATA_YZ 0x16   // 4 bytes
-#define ACC_DATA 0x08      // 6 bytes
 
 #define BNO_CHIP_ID_REG 0x00
 #define BNO_CHIP_ID 0xA0
@@ -37,6 +35,9 @@
 #define I2C_SEQ_PERIOD_MS 10    // one AS5600 + BNO055 read sequence every 10 ms
 #define I2C_STEP_TIMEOUT_MS 20  // a single DMA read taking longer than this = bus stuck -> recover
 #define BNO_RETRY_MS 1000       // re-init the BNO055 this often while it isn't responding
+// I2C1 runs at 50 kHz (main.c MX_I2C1_Init + .ioc). Digital noise filter in tPCLK1 units (0..15):
+// 8 x 27.8 ns at 36 MHz = ~220 ns spike rejection (i2c_apply_filters)
+#define I2C_DIGITAL_FILTER 8
 
 #define UART_DBG_PERIOD_MS 100  // IMU debug line on USART1 (PA9 TX, 115200 8N1) at 10 Hz
 
@@ -45,61 +46,48 @@
 //   MOTORS_TYPE (9)          RX, DLC 5: int16 LE drive, int16 LE steer (duty, +-MOTORS_RAW_MAX = full),
 //                            uint8 sequence (1..255; 0 = safe frame, both motors 0)
 //   HEARTBEAT_TYPE (2)       RX, DLC 2: two numbers; answered with HEARTBEAT_REPLY_TYPE (6), DLC 8
-//   SENSORS_TYPE (4)         TX every BOARD_PERIOD_MS, DLC 8, int16 LE (see CAN_Send_Sensors)
+//   SENSORS_TYPE (4)         TX every BOARD_PERIOD_MS, DLC 8, int16 LE, SENSOR_INVALID when not available:
+//                            data0-1 drive current 0.01 A, data2-3 steer current 0.01 A (invalid while
+//                            the scale is 0), data4-5 drive velocity 0.001 rad/s (+ = forward),
+//                            data6-7 steering angle 0.0001 rad, -pi..pi, + = left, 0 = straight
+//                            (steer_filter: AS5600 + BNO055 gyro + TIM3 quad; invalid while the
+//                            filter has no recent AS5600 reading)
 //   LIMIT_TYPE (10)          TX on change, DLC 2: [left, right], 1 = pressed
 #define SENSOR_INVALID ((int16_t)-32768)
 
 // not in wheel.yaml (ROS sends none of them), kept for bench tools
 #define SENSORS_CHECK 0b00011 // RX request -> TX status reply (same ID)
 
-/* EKF (KF-on-STM32) commands */
-#define ZERO_CAL 0b01100    // RX: capture current AS5600 / TIM3 position as zero, reset EKF
-/* RX: runtime EKF parameter override. data0 = index, data1..4 = float32 little-endian.
- * 0=Q_THETA 1=Q_OMEGA 2=R_MAG 3=R_GYRO 4=R_QUAD 5=mag_trust 6=gyro_trust 7=quad_trust
- * (5..7: nonzero = use that sensor, 0 = skip its update) 8=gyro_axis_select (0=X,1=Y,2=Z)
- * 9=ekf_gyro_accel_alpha */
-#define TUNE_EKF 0b01101
-
-/* SENSORS (TXB0 mailbox), DLC 8, int16 little-endian, SENSOR_INVALID (-32768) when not available:
- *   data0-1 : drive motor current, 0.01 A  (invalid while DRIVE_CURRENT_SCALE is 0)
- *   data2-3 : steer motor current, 0.01 A  (invalid while STEER_CURRENT_SCALE is 0)
- *   data4-5 : drive wheel angular velocity, 0.001 rad/s, + = forward (TIM2, INVERT_DRIVE_ENCODER)
- *   data6-7 : steering angle, 0.0001 rad, -pi..pi, + = left, 0 = straight
- *             (EKF, INVERT_STEER_SENSOR, STEER_ZERO; invalid while the AS5600 is not usable) */
-
 #define MAKE_ARBITRATION_ID(node, msg) (((node) << ID_SHIFT) | (msg))
 
 /* Drive wheel (TIM2 quadrature) ----------------------------------------------*/
 // encoder counts per motor turn x motor turns per wheel turn, both from board_config.h
 #define DRIVE_COUNTS_PER_WHEEL_REV ((float)DRIVE_COUNTS_PER_MOTOR_REV * (float)DRIVE_GEAR_RATIO)
+#define AS5600_COUNTS_PER_REV 4096.0f
+
+/* Steering angle filter (steer_filter.h) -------------------------------------*/
+// The noise values and STEER_ZERO are each board's own, in board_config.h (configs/boards/<wheel>.yaml
+// steer_zero and steer_filter.*). A board_config.h without them does not build: regenerate it.
+#define BNO_GYRO_DPS_PER_LSB 0.0625f   // BNO055 GYR_DATA: 16 LSB = 1 deg/s
 
 /* Timing --------------------------------------------------------------------*/
 // BOARD_PERIOD_MS (sensors), COMMAND_TIMEOUT_MS (motors stop), RESTARTED_HOLD_MS: board_config.h
 #define CAN_RX_MAX_PER_PASS 8  // CAN_ProcessRx drains at most this many frames per main-loop pass
-#define BUSOFF_CHECK_PERIOD_MS 200
+// MCP2515 health: one 7-register SPI read every CAN_HEALTH_PERIOD_MS (catches a chip reset, a
+// corrupted mode, bus-off, dead SPI, un-ACKed TX); a failed check -> CANSPI_Recover() at once.
+// After a failed recovery (chip not answering) the next attempt waits CAN_RECOVER_RETRY_MS.
+#define CAN_HEALTH_PERIOD_MS 10
+#define CAN_RECOVER_RETRY_MS 100
+#define CAN_LED_RECOVER_OFF_MS 200 // SPI_debug LED goes dark this long after each recovery (visible blink)
+// Test only: 1 = every CAN_FAULT_INJECT_PERIOD_MS break the MCP2515 on purpose, alternating a
+// RESET (like a brown-out) and listen-only mode (like a garbled SPI write), to prove recovery
+// on the bench without the motor. Must be 0 in normal use.
+#define CAN_FAULT_INJECT 0
+#define CAN_FAULT_INJECT_PERIOD_MS 2000
 
 #define DEBOUNCE_TIME 20 //in ms
-
-/* EKF: 2 states (theta, omega) of the steering axis, in raw AS5600 12-bit units (counts, counts/s).
- * Measurements: AS5600 angle -> theta, BNO055 gyro (+accel complementary filter) -> omega,
- * steering motor quadrature encoder (TIM3) -> theta. Q/R below are the boot defaults;
- * TUNE_EKF overrides them at runtime. Not yet tuned on hardware. */
-#define EKF_COUNTS_PER_REV 4096.0f          // AS5600 12-bit range
-#define EKF_T_MOTOR 0.15f                    // steering motor time constant (s)
-#define EKF_RAD_TO_COUNT2 ((EKF_COUNTS_PER_REV / 6.283185307f) * (EKF_COUNTS_PER_REV / 6.283185307f))
-#define EKF_Q_THETA_DEFAULT (0.001f * EKF_RAD_TO_COUNT2)   // process noise, theta
-#define EKF_Q_OMEGA_DEFAULT (0.01f  * EKF_RAD_TO_COUNT2)   // process noise, omega
-#define EKF_R_MAG_DEFAULT   (0.05f  * EKF_RAD_TO_COUNT2)   // AS5600 measurement noise
-#define EKF_R_GYRO_DEFAULT  (0.01f  * EKF_RAD_TO_COUNT2)   // BNO055 gyro measurement noise
-#define EKF_P_INIT 1000.0f                   // initial covariance (both diagonal entries)
-#define EKF_PREDICT_DT_MAX_S 0.05f           // a longer gap (I2C recovery, debugger halt) is clamped
-// steering quadrature encoder (TIM3): 28 counts/motor rev (x4 decode) through the motor's internal
-// 19.2:1 gearbox, then a separate external 30:1 steering gear. The stages are in series, so they
-// multiply: 28 * 19.2 * 30 = 16128 counts per steering (AS5600) shaft revolution.
-#define EKF_QUAD_COUNTS_PER_REV 16128.0f
-#define EKF_R_QUAD_DEFAULT (0.1f * EKF_RAD_TO_COUNT2)
-#define EKF_QUAD_STALL_TIMEOUT_MS 3000       // TIM3 counter frozen this long -> skip quad updates
-#define EKF_GYRO_ACCEL_ALPHA_DEFAULT 0.98f   // gyro/accel complementary filter weight (1.0 = gyro only)
+// software steering limit, degrees either side of the calibrated front (STEER_ZERO)
+#define STEER_SOFT_LIMIT_DEG 130.0f
 
 /* Types ---------------------------------------------------------------------*/
 typedef enum {
@@ -107,9 +95,7 @@ typedef enum {
     I2C_AS_STATUS,
     I2C_AS_ANGLE,
     I2C_BNO_STATUS,
-    I2C_BNO_ANGVEL,     // gyro X
-    I2C_BNO_GYRO_YZ,    // gyro Y, Z
-    I2C_BNO_ACCEL       // accelerometer X, Y, Z
+    I2C_BNO_ANGVEL
 } I2C_SeqState;
 
 /* CubeMX handles (defined in main.c) ----------------------------------------*/
@@ -128,31 +114,21 @@ extern volatile bool CAN_checker;
 extern volatile uint32_t can_init_attempts;
 extern volatile uint32_t last_motors_tick;  // time of the last accepted MOTORS frame
 extern volatile bool motors_timed_out;      // set by the main loop on COMMAND_TIMEOUT_MS expiry, cleared by a MOTORS frame
-
-/* EKF state (volatile so it shows in Live Expressions) */
-extern volatile float ekf_theta, ekf_omega;
-extern volatile float ekf_P11, ekf_P12, ekf_P22;
-extern volatile uint32_t ekf_mag_zero_offset;   // raw AS5600 units, set by ZERO_CAL
-extern volatile float ekf_q_theta, ekf_q_omega, ekf_r_mag, ekf_r_gyro, ekf_r_quad;
-extern volatile bool ekf_quad_fusion_enabled;
-extern volatile bool ekf_quad_stalled;          // TIM3 counter hasn't moved for EKF_QUAD_STALL_TIMEOUT_MS
-extern volatile int32_t ekf_quad_zero_offset;   // raw TIM3 units, set by ZERO_CAL
-extern volatile bool ekf_mag_trust, ekf_gyro_trust;
-extern volatile uint8_t gyro_axis_select;       // BNO055 gyro axis used as steering rate (0=X,1=Y,2=Z)
-extern volatile float ekf_gyro_accel_alpha;
-// diagnostics (Live Expressions), not EKF inputs themselves
-extern volatile float raw_gyro_counts_per_s;        // selected gyro axis, unfused
-extern volatile float fused_imu_rate_counts_per_s;  // gyro+accel blend, what feeds ekf_update_gyro()
-extern volatile float accel_axis_a_raw, accel_axis_b_raw;
-extern volatile int16_t drive_omega_mrad_s;         // last SENSORS drive velocity
+extern volatile int16_t drive_omega_mrad_s; // last SENSORS drive velocity
+extern SteerFilter steer_filter;            // steering angle filter (Live Expressions)
 
 /* Functions -----------------------------------------------------------------*/
 // I2C / sensors
 void i2c_bus_recover(void);
+void i2c_apply_filters(void); // I2C1 analog + digital noise filter; after every HAL_I2C_Init
 void imu_boot_init(uint32_t timeout_ms);
 void i2c_seq_sync(void);
 void i2c_poll(void);
-bool i2c_sensors_ok(void);  // BNO055 up, AS5600 answering and seeing its magnet (I2C_debug LED)
+
+// steering angle filter: init once at the end of boot, poll every main-loop pass
+void steer_init(void);
+void steer_poll(void);
+bool i2c_sensors_ok(void);  // BNO055 up and AS5600 answering (I2C_debug LED); magnet bit not checked
 
 // UART debug
 void uart_dbg_boot(bool can_ok);
@@ -163,25 +139,17 @@ void CAN_Send_Sensors(void);
 void CAN_Send_SensorCheck(void);
 void CAN_PWMInterrupt(void);
 void CAN_Heartbeat(void);
+void heartbeat_led_poll(void); // every main-loop pass: ends a heartbeat LED pulse (PC13)
 void CAN_ProcessRx(void);
 void CAN_ConfigFilters(void);
-void CAN_FlushRx(void);     // discard frames already waiting in the MCP2515 (end of boot, after a re-init)
-
-// EKF
-void ekf_init(void);
-void ekf_predict(void);
-void ekf_update_mag(uint16_t raw_angle_12bit);
-void ekf_update_gyro(float raw_omega_counts_per_sec);
-void ekf_update_quad(uint16_t raw_quad_count);  // no-op unless ekf_quad_fusion_enabled
-void ekf_zero_calibrate(void);
-void ekf_tune(uint8_t param_index, float new_value);
-float fuse_gyro_accel_rate(float gyro_raw_counts_per_s, float dt_s);
+void CAN_FlushRx(void);     // discard frames already waiting in the MCP2515 (end of boot only)
+void CAN_FaultInjectPoll(void); // does nothing unless CAN_FAULT_INJECT is 1
 
 // motors / limit switches
 void motors_stop(void);
-void motor_stop_channel(uint32_t channel);
 void motor_set(uint32_t channel, uint8_t dir, uint16_t pwm);
 void limit_poll(void);
+void steer_soft_limit_poll(void); // software steering limit, every main-loop pass
 
 // misc
 void delay_us(uint16_t us);

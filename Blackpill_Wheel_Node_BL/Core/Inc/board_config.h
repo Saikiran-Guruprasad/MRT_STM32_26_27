@@ -6,7 +6,9 @@
  * (it refuses while values in configs/ are still to_be_confirmed). Until then this placeholder keeps
  * the project building with the same macro names. Its CONFIG_HASH does not match the YAML, so ROS
  * reports the board "flashed with another configuration" (not ready) until the generated file is here.
- * Values below reproduce the firmware's previous behaviour (no inversion, zero 0, currents invalid).
+ * Values below reproduce the firmware's previous behaviour (no inversion, currents invalid), except
+ * the steering zero and the steering filter, which come from wheel_calib_BL.txt (2026-12-11) and
+ * are also in configs/boards/bl.yaml, so the generated header carries the same numbers.
  */
 #ifndef WHEEL_BOARD_CONFIG_H
 #define WHEEL_BOARD_CONFIG_H
@@ -14,7 +16,7 @@
 #define BOARD_PLACEHOLDER 1     /* not in the generated header */
 
 #define BOARD_NAME "bl"
-#define CONFIG_HASH (0)
+#define CONFIG_HASH (0x99f7)
 #define PROTOCOL_VERSION (1)
 #define NODE_ID (4)
 #define ID_SHIFT (5)
@@ -53,7 +55,17 @@
 #define INVERT_STEER_MOTOR 0
 #define INVERT_DRIVE_ENCODER 0
 #define INVERT_STEER_SENSOR 0
-#define STEER_ZERO (0.0f)               /* rad: the angle read with the wheel straight */
+/* rad: the angle read with the wheel straight. wheel_calib_BL.txt ENCODER_ZERO_RAW_COUNTS = 3292
+ * (mean 289.355 deg, std 0.312 deg): wrap_pi(3292 * 2 pi / 4096) */
+#define STEER_ZERO (-1.233321f)
+/* steering filter noise, AS5600 count units (steer_filter.h). Only R_MAG and R_GYRO come from
+ * wheel_calib_BL.txt; Q and R_QUAD are kept from the previous BL code (the file's 0.00 for them
+ * is intentional and not used). */
+#define STEER_FILTER_Q_THETA (424.97f)
+#define STEER_FILTER_Q_OMEGA (4249.72f)
+#define STEER_FILTER_R_MAG (12.56f)
+#define STEER_FILTER_R_GYRO (0.96f)
+#define STEER_FILTER_R_QUAD (1.0f)
 #define DRIVE_CURRENT_OFFSET (0.0f)     /* raw ADC counts */
 #define DRIVE_CURRENT_SCALE (0.0f)      /* A per count; 0 here = not calibrated, sent as invalid */
 #define STEER_CURRENT_OFFSET (0.0f)

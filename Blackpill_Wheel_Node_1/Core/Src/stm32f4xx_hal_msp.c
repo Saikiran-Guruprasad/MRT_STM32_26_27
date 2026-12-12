@@ -237,6 +237,15 @@ void HAL_I2C_MspInit(I2C_HandleTypeDef* hi2c)
     __HAL_LINKDMA(hi2c,hdmatx,hdma_i2c1_tx);
 
   /* USER CODE BEGIN I2C1_MspInit 1 */
+    /* PB6/PB7 (SCL/SDA) at LOW speed instead of VERY_HIGH: at 50 kHz only the open-drain falling
+     * edges are driven, and softer edges ring less and couple less noise into neighbouring wires.
+     * Done here (USER CODE) so a CubeMX regeneration keeps it. */
+    GPIO_InitStruct.Pin = GPIO_PIN_6|GPIO_PIN_7;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_OD;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    GPIO_InitStruct.Alternate = GPIO_AF4_I2C1;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* USER CODE END I2C1_MspInit 1 */
 
@@ -309,6 +318,11 @@ void HAL_SPI_MspInit(SPI_HandleTypeDef* hspi)
     HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* USER CODE BEGIN SPI2_MspInit 1 */
+    /* SCK/MISO/MOSI at MEDIUM speed instead of VERY_HIGH: the SPI runs at 2.25 MHz, slower edges
+     * mean less ringing on the wires to the MCP2515 module and less noise radiated / picked up.
+     * Done here (USER CODE) so a CubeMX regeneration keeps it. */
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_MEDIUM;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* USER CODE END SPI2_MspInit 1 */
 

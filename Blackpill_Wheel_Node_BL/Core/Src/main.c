@@ -57,8 +57,9 @@ UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
 static uint32_t last_sensors_tick = 0;
-static uint32_t last_bussoff_check_tick = 0;
-static volatile uint32_t counter = 0;
+static uint32_t last_can_health_tick = 0;  // last MCP2515 health check / recovery attempt
+static uint32_t last_can_recover_tick = 0; // last successful runtime recovery (SPI_debug LED blink)
+static bool can_recovered_once = false;
 volatile bool iwdg_reset_seen = false; // last reset came from the watchdog (Live Expressions)
 /* USER CODE END PV */
 
@@ -66,14 +67,14 @@ volatile bool iwdg_reset_seen = false; // last reset came from the watchdog (Liv
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
-static void MX_ADC1_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_SPI2_Init(void);
 static void MX_TIM2_Init(void);
+static void MX_USART1_UART_Init(void);
+static void MX_ADC1_Init(void);
 static void MX_TIM3_Init(void);
 static void MX_TIM5_Init(void);
 static void MX_TIM1_Init(void);
-static void MX_USART1_UART_Init(void);
 /* USER CODE BEGIN PFP */
 /* USER CODE END PFP */
 
@@ -112,14 +113,14 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_DMA_Init();
-  MX_ADC1_Init();
   MX_I2C1_Init();
   MX_SPI2_Init();
   MX_TIM2_Init();
+  MX_USART1_UART_Init();
+  MX_ADC1_Init();
   MX_TIM3_Init();
   MX_TIM5_Init();
   MX_TIM1_Init();
-  MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
   HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buf, 2);
   __HAL_DMA_DISABLE_IT(hadc1.DMA_Handle, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
@@ -131,6 +132,7 @@ int main(void)
 
   HAL_TIM_Base_Start(&htim1);
 
+  // DIR low and both compares 0 before the PWM outputs start
   HAL_GPIO_WritePin(GPIOA,GPIO_PIN_4,0);
   HAL_GPIO_WritePin(GPIOA,GPIO_PIN_5,0);
   __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, 0);
@@ -186,20 +188,20 @@ int main(void)
 //
 //  HAL_Delay(1000);
 
-  last_bussoff_check_tick = HAL_GetTick();
+  last_can_health_tick = HAL_GetTick();
   last_sensors_tick = HAL_GetTick();
   last_motors_tick = HAL_GetTick();
   i2c_seq_sync();
-  ekf_init();
+  steer_init(); // steering angle filter: starts with the first AS5600 reading of the loop
+
+  // frames that arrived during the ~2.5 s of boot delays are stale: drop them, motors stay 0
+  // until the first MOTORS frame received from here on
+  CAN_FlushRx();
 
   // watchdog last: the boot delays above (~2.5 s) would trip it. Fed once per loop pass.
   iwdg_reset_seen = (RCC->CSR & RCC_CSR_IWDGRSTF) != 0;
   RCC->CSR |= RCC_CSR_RMVF;
   iwdg_start();
-
-  // frames that arrived during the ~2.5 s of boot delays are stale: drop them, motors stay 0
-  // until the first MOTORS frame received from here on
-  CAN_FlushRx();
 
   /* USER CODE END 2 */
 
@@ -210,28 +212,37 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-
       iwdg_feed();      // only here: a stuck loop resets the board (motors off after reset)
 
-      i2c_poll();       // also runs the EKF mag / gyro updates as their reads complete
+      i2c_poll();
+      steer_poll(); // filter predict + TIM3 quad update, once per ms
       uart_dbg_poll();
-      ekf_predict();
-      ekf_update_quad((uint16_t)__HAL_TIM_GET_COUNTER(&htim3)); // steering quad encoder
 
-      if (HAL_GetTick() - last_bussoff_check_tick >= BUSOFF_CHECK_PERIOD_MS){
-    	  last_bussoff_check_tick = HAL_GetTick();
-    	  if (!CAN_checker || CANSPI_isBussOff()){
-    		  motors_stop(); // no commands can arrive while the MCP2515 is re-initialised
-    		  CAN_checker = CANSPI_Initialize(); // also retries a failed boot-time init
-    		  can_init_attempts++;
-    		  if (CAN_checker) CAN_FlushRx();
+      CAN_FaultInjectPoll(); // test option, empty unless CAN_FAULT_INJECT is 1
+
+      // MCP2515 health: one SPI read every CAN_HEALTH_PERIOD_MS. A reset / wrong mode / bus-off /
+      // dead SPI / un-ACKed TX -> fast re-init (~1-2 ms). The motors keep their last command: the
+      // COMMAND_TIMEOUT_MS check below still stops them if no new MOTORS frame arrives. While the
+      // chip doesn't answer at all (or the boot-time init failed), retry every CAN_RECOVER_RETRY_MS.
+      {
+    	  uint32_t now = HAL_GetTick();
+    	  uint32_t period = CAN_checker ? CAN_HEALTH_PERIOD_MS : CAN_RECOVER_RETRY_MS;
+    	  if (now - last_can_health_tick >= period){
+    		  last_can_health_tick = now;
+    		  if (!CAN_checker || CANSPI_HealthCheck() != CANSPI_HEALTH_OK){
+    			  CAN_checker = CANSPI_Recover();
+    			  can_init_attempts++;
+    			  if (CAN_checker){
+    				  last_can_recover_tick = HAL_GetTick();
+    				  can_recovered_once = true;
+    			  }
+    		  }
     	  }
       }
 
       // command timeout: one MOTORS frame carries both motors, so one timer stops both
       if (HAL_GetTick() - last_motors_tick >= COMMAND_TIMEOUT_MS){
-    	  motor_stop_channel(TIM_CHANNEL_3);
-    	  motor_stop_channel(TIM_CHANNEL_4);
+    	  motors_stop();
     	  motors_timed_out = true; // reported in heartbeat_reply state bit5
       }
 
@@ -240,20 +251,23 @@ int main(void)
   		  if (HAL_GetTick() - last_sensors_tick >= BOARD_PERIOD_MS) last_sensors_tick = HAL_GetTick(); // resync if we fell behind
   		  CAN_Send_Sensors(); // currents + drive velocity + steering angle -> TXB0 mailbox
   	  }
-  	  if (counter==1000){
-  		  HAL_GPIO_TogglePin(GPIOC,GPIO_PIN_13);
-  		  counter = 0;
-  	  }
+  	  heartbeat_led_poll(); // PC13 (CAN_DEBUG): one ~200 ms blink per heartbeat reply
 
   	  limit_poll();
+  	  steer_soft_limit_poll(); // +-STEER_SOFT_LIMIT_DEG from the calibrated front
 
-  	  HAL_GPIO_WritePin(I2C_debug_GPIO_Port, I2C_debug_Pin, i2c_sensors_ok() ? GPIO_PIN_SET : GPIO_PIN_RESET); // I2C_debug: high = BNO055 up + AS5600 answering with magnet
-  	  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_14, CAN_checker ? GPIO_PIN_SET : GPIO_PIN_RESET); // SPI_debug: high = MCP2515 verified and in normal mode
+  	  HAL_GPIO_WritePin(I2C_debug_GPIO_Port, I2C_debug_Pin, i2c_sensors_ok() ? GPIO_PIN_SET : GPIO_PIN_RESET); // I2C_debug: high = BNO055 up + AS5600 answering (magnet bit not checked)
+  	  // SPI_debug: high = MCP2515 passed its last health check (refreshed every CAN_HEALTH_PERIOD_MS);
+  	  // dark while it is down, and for CAN_LED_RECOVER_OFF_MS after each recovery (a visible blink)
+  	  {
+  		  bool led_on = CAN_checker &&
+  				  (!can_recovered_once || HAL_GetTick() - last_can_recover_tick >= CAN_LED_RECOVER_OFF_MS);
+  		  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_14, led_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  	  }
 
   	  CAN_ProcessRx();
-  	  CANSPI_TxService(); // queued event frames (heartbeat, sensor check, limit switch) -> TXB1/TXB2
+  	  CANSPI_TxService(); // heartbeat / sensor-check / limit-switch frames -> TXB1/TXB2
 
-  	  counter++;
   	  delay_us(100);
     }
   /* USER CODE END 3 */
@@ -382,7 +396,7 @@ static void MX_I2C1_Init(void)
 
   /* USER CODE END I2C1_Init 1 */
   hi2c1.Instance = I2C1;
-  hi2c1.Init.ClockSpeed = 100000;
+  hi2c1.Init.ClockSpeed = 50000;
   hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
   hi2c1.Init.OwnAddress1 = 0;
   hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
@@ -395,6 +409,7 @@ static void MX_I2C1_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN I2C1_Init 2 */
+  i2c_apply_filters(); // analog + digital noise filters (FLTR); re-applied after every bus recovery
 
   /* USER CODE END I2C1_Init 2 */
 
@@ -423,7 +438,7 @@ static void MX_SPI2_Init(void)
   hspi2.Init.CLKPolarity = SPI_POLARITY_LOW;
   hspi2.Init.CLKPhase = SPI_PHASE_1EDGE;
   hspi2.Init.NSS = SPI_NSS_SOFT;
-  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_4;
+  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_16;
   hspi2.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi2.Init.TIMode = SPI_TIMODE_DISABLE;
   hspi2.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
@@ -728,10 +743,10 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(GPIOA, DIR1_Pin|DIR2_Pin|GPIO_PIN_8, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(CAN_CS_GPIO_Port, CAN_CS_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOB, IMU_RST_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(IMU_RST_GPIO_Port, IMU_RST_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(CAN_CS_GPIO_Port, CAN_CS_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pins : PC13 SPI_debug_Pin I2C_debug_Pin */
   GPIO_InitStruct.Pin = GPIO_PIN_13|SPI_debug_Pin|I2C_debug_Pin;
