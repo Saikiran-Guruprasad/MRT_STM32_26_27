@@ -6,7 +6,7 @@
  * (it refuses while values in configs/ are still to_be_confirmed). Until then this placeholder keeps
  * the project building with the same macro names. Its CONFIG_HASH does not match the YAML, so ROS
  * reports the board "flashed with another configuration" (not ready) until the generated file is here.
- * Values below reproduce the firmware's previous behaviour (no inversion, currents invalid), except
+ * Values below reproduce the firmware's previous behaviour (no inversion), except
  * the steering zero and the steering filter, which come from wheel_calib_FL.txt (2026-12-10) and
  * are also in configs/boards/fl.yaml, so the generated header carries the same numbers.
  */
@@ -67,10 +67,6 @@
 #define STEER_FILTER_R_MAG (1.92f)
 #define STEER_FILTER_R_GYRO (1.05f)
 #define STEER_FILTER_R_QUAD (1.0f)
-#define DRIVE_CURRENT_OFFSET (0.0f)     /* raw ADC counts */
-#define DRIVE_CURRENT_SCALE (0.0f)      /* A per count; 0 here = not calibrated, sent as invalid */
-#define STEER_CURRENT_OFFSET (0.0f)
-#define STEER_CURRENT_SCALE (0.0f)
 #define LIMIT_SWAP 0
 #define LIMIT_NORMALLY_CLOSED 0
 

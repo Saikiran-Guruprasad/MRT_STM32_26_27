@@ -50,7 +50,7 @@ Read this first. It is dense on purpose. Paths are relative to `Desktop/STM32` u
   - Drive encoder on TIM3 (PA6/PA7), 10562.2 counts per wheel turn (28 × 377.22).
   - Steering quad on TIM2 (PA0/PA1), 16128 counts per steering turn (28 × 19.2 × 30), handled as a 16-bit counter.
   - Picked by `DRIVE_QUAD_TIM` / `STEER_QUAD_TIM` in `mobility_peripherals.h`. They were the other way round (drive TIM2, steering TIM3) until 2026-12-13, when the rover showed them swapped (seen on the right wheels); changed on all 8 wheel projects.
-- **ADC1** with circular DMA: `adc_buf[0]` = PB0 steering current, `adc_buf[1]` = PB1 drive current. The scales are 0, so the currents are sent as invalid.
+- **ADC1** with circular DMA: `adc_buf[0]` = PB0 steering current, `adc_buf[1]` = PB1 drive current. Since 2026-12-13 the firmware does no current calculation: SENSORS data0-1 / data2-3 carry `adc_buf[1]` / `adc_buf[0]` as raw 12-bit ADC counts (0..4095, never invalid). `current_e2_amp` and the `*_CURRENT_OFFSET` / `*_CURRENT_SCALE` macros are gone from all 8 wheel projects; any conversion to amps belongs in ROS. A regenerated `board_config.h` may bring the macros back; they are unused.
 - **I2C1** with DMA: AS5600 (0x36) angle register 0x0E and status 0x0B (bit 5 = MD, magnet detected); BNO055 (0x28) gyro 0x14 and SYS_STATUS 0x39.
   - The read sequence runs every 10 ms, one DMA step per `i2c_poll()` call.
   - A step that takes more than 20 ms triggers `i2c_bus_recover()`, which bit-bangs 9 clocks plus a STOP and then re-inits. A failed re-init counts `i2c_err_count`; it does not call Error_Handler.

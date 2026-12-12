@@ -404,29 +404,24 @@ void steer_soft_limit_poll(void){
 	steer_soft_stops++;
 }
 
-// motor current in 0.01 A: A = (reading - offset) * scale; scale 0 = not calibrated -> invalid
-static int16_t current_e2_amp(uint16_t raw, float offset, float scale){
-	if (scale == 0.0f) return SENSOR_INVALID;
-	return to_field(((float)raw - offset) * scale * 100.0f);
-}
-
 // SENSORS (the only periodic frame, layout in the header) -> TXB0 mailbox:
 // a newer frame replaces one that was never ACKed.
 void CAN_Send_Sensors(void){
 	int16_t omega = drive_omega_update();
 	drive_omega_mrad_s = omega;
-	// raw ADC: adc_buf[1] = drive, adc_buf[0] = steering motor current
-	int16_t i_drive = current_e2_amp(adc_buf[1], (float)DRIVE_CURRENT_OFFSET, (float)DRIVE_CURRENT_SCALE);
-	int16_t i_steer = current_e2_amp(adc_buf[0], (float)STEER_CURRENT_OFFSET, (float)STEER_CURRENT_SCALE);
+	// motor current sensors as raw 12-bit ADC counts (0..4095), no conversion to amps:
+	// adc_buf[1] = drive (PB1), adc_buf[0] = steering (PB0)
+	uint16_t adc_drive = adc_buf[1];
+	uint16_t adc_steer = adc_buf[0];
 	int16_t ang = steer_angle_e4_rad();
 
 	tx_sensors.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
 	tx_sensors.frame.id = sensors_msg;
 	tx_sensors.frame.dlc = 8;
-	tx_sensors.frame.data0 = (uint16_t)i_drive & 0xFF;
-	tx_sensors.frame.data1 = ((uint16_t)i_drive >> 8) & 0xFF; // drive current, 0.01 A
-	tx_sensors.frame.data2 = (uint16_t)i_steer & 0xFF;
-	tx_sensors.frame.data3 = ((uint16_t)i_steer >> 8) & 0xFF; // steer current, 0.01 A
+	tx_sensors.frame.data0 = adc_drive & 0xFF;
+	tx_sensors.frame.data1 = (adc_drive >> 8) & 0xFF; // drive current sensor, raw ADC
+	tx_sensors.frame.data2 = adc_steer & 0xFF;
+	tx_sensors.frame.data3 = (adc_steer >> 8) & 0xFF; // steer current sensor, raw ADC
 	tx_sensors.frame.data4 = (uint16_t)omega & 0xFF;
 	tx_sensors.frame.data5 = ((uint16_t)omega >> 8) & 0xFF;   // drive velocity, 0.001 rad/s
 	tx_sensors.frame.data6 = (uint16_t)ang & 0xFF;

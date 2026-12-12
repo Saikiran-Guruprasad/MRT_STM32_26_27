@@ -47,8 +47,9 @@
 //                            uint8 sequence (1..255; 0 = safe frame, both motors 0)
 //   HEARTBEAT_TYPE (2)       RX, DLC 2: two numbers; answered with HEARTBEAT_REPLY_TYPE (6), DLC 8
 //   SENSORS_TYPE (4)         TX every BOARD_PERIOD_MS, DLC 8, int16 LE, SENSOR_INVALID when not available:
-//                            data0-1 drive current 0.01 A, data2-3 steer current 0.01 A (invalid while
-//                            the scale is 0), data4-5 drive velocity 0.001 rad/s (+ = forward),
+//                            data0-1 drive current sensor, data2-3 steer current sensor (both raw
+//                            12-bit ADC counts 0..4095, never invalid), data4-5 drive velocity
+//                            0.001 rad/s (+ = forward),
 //                            data6-7 steering angle 0.0001 rad, -pi..pi, + = left, 0 = straight
 //                            (steer_filter: AS5600 + BNO055 gyro + quad; invalid while the
 //                            filter has no recent AS5600 reading)
