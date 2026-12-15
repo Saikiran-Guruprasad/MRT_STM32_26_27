@@ -196,6 +196,11 @@ void HAL_SPI_MspInit(SPI_HandleTypeDef* hspi)
     HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* USER CODE BEGIN SPI2_MspInit 1 */
+    /* SCK/MISO/MOSI at MEDIUM speed instead of VERY_HIGH: the SPI runs at 2.25 MHz, slower edges
+     * mean less ringing on the wires to the MCP2515 module and less noise radiated / picked up.
+     * Done here (USER CODE) so a CubeMX regeneration keeps it. */
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_MEDIUM;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* USER CODE END SPI2_MspInit 1 */
 

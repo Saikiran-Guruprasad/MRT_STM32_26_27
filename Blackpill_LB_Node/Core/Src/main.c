@@ -21,37 +21,11 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include <stdbool.h>
-#include "CANSPI.h"
-#include "MCP2515.h"
+#include "lb_peripherals.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-#define lb 11  // LB node number (wrist = 9, gripper = 10)
-#define CAN_FAIL 10000
-
-#define QUAD_DATA 0b00010  //SEND QUAD DATAS
-#define SENSORS_CHECK 0b11111 //SENSOR CHECK AT BEGINNING
-
-#define HEARTBEAT 0b00000  //HEARTBEAT RECEIVED
-#define HEARTBEATED 0b00001 //HEARTBEAT SENT
-
-#define PWM 0b10010 //PWM TO BE RECEIVED
-
-#define PWM_INTERRUPT 0b01010
-
-#define MAKE_ARBITRATION_ID(node, msg) (((node) << 5) | (msg))
-
-#define CPR_ENC1 (1000*4)   // TIM3 encoder
-#define CPR_ENC2 5000       // TIM2 encoder (matches Period = 4999)
-#define dt 0.0001
-
-#define BUSOFF_CHECK_PERIOD_MS 200
-
-#define CMD_TTL_MS 200
-#define CAN_TX_PERIOD_MS 500  // 2 Hz quad frame, same as the wheel nodes
-#define DEBOUNCE_TIME    20   // PLACEHOLDER: ms, set to your switch's bounce time
 
 /* USER CODE END PTD */
 
@@ -77,58 +51,12 @@ TIM_HandleTypeDef htim3;
 TIM_HandleTypeDef htim5;
 
 /* USER CODE BEGIN PV */
-volatile uint16_t adc_buf[2];
-
-uint16_t enc1_count;
-uint16_t enc2_count;
-
-uCAN_MSG tx_quad_curr;
-uCAN_MSG tx_sensor_check;
-
-uCAN_MSG tx_heartbeat;
-uCAN_MSG tx_pwminterrupt;
-
-uCAN_MSG rx;
-
-uint8_t timer = 0;
+static uint32_t last_can_tx_tick = 0;
+static uint32_t last_can_health_tick = 0;
+static uint32_t last_can_recover_tick = 0;
+static bool can_recovered_once = false;
+static volatile bool iwdg_reset_seen = false; // the last reset came from the watchdog (debugger)
 static volatile uint32_t counter = 0;
-static volatile uint16_t heartbeater = 0;
-static volatile uint32_t CAN_failed_counter = 0;
-static uint32_t last_bussoff_check_tick = 0;
-static volatile uint32_t tx_drop_count = 0;
-volatile bool beat_pls = false;
-volatile bool CAN_checker = false;
-
-static volatile uint16_t pwm_left = 0;
-static volatile uint16_t pwm_right = 0;
-static volatile uint8_t dir_left = 0;
-static volatile uint8_t dir_right = 0;
-
-uint32_t last_can_tx_tick = 0;
-uint32_t last_cmd_tick = 0;
-
-static volatile uint32_t last_edge_left = 0, last_edge_right = 0;
-static volatile uint32_t limit_edges_left = 0, limit_edges_right = 0;
-static volatile uint32_t limit_stops = 0;
-static uint8_t reported_left = 0, reported_right = 0;   // last limit-switch state sent in PWM_INTERRUPT
-
-uint16_t pwm_msg_left = MAKE_ARBITRATION_ID(lb, PWM);
-
-uint16_t quad_msg = MAKE_ARBITRATION_ID(lb, QUAD_DATA);
-uint16_t sensor_check_msg = MAKE_ARBITRATION_ID(lb, SENSORS_CHECK);
-
-uint16_t heartbeat_msg = MAKE_ARBITRATION_ID(lb, HEARTBEAT);
-uint16_t heartbeated_msg = MAKE_ARBITRATION_ID(lb, HEARTBEATED);
-
-uint16_t pwminterrupted_msg = MAKE_ARBITRATION_ID(lb, PWM_INTERRUPT);
-
-uint16_t angle[2] = {0,0};
-uint16_t angle_last[2] = {0,0};
-int16_t rpm_act[2] = {0,0};            // signed RPM, updated every RPM_PERIOD_MS
-static uint16_t enc_last[2] = {0,0};
-static uint32_t last_rpm_tick = 0;
-#define RPM_PERIOD_MS 50
-
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -142,114 +70,6 @@ static void MX_TIM3_Init(void);
 static void MX_TIM5_Init(void);
 static void MX_TIM1_Init(void);
 /* USER CODE BEGIN PFP */
-
-uint8_t dir_blocked(uint32_t channel, uint8_t dir);
-
-void CAN_PWMInterrupt(void){
-	tx_pwminterrupt.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
-	tx_pwminterrupt.frame.id = pwminterrupted_msg;
-	tx_pwminterrupt.frame.dlc = 2;
-	tx_pwminterrupt.frame.data0 = reported_left;
-	tx_pwminterrupt.frame.data1 = reported_right; // data0 = left switch (PB2), data1 = right switch (PB10), 1 = pressed
-	if (!CANSPI_Transmit(&tx_pwminterrupt)) tx_drop_count++;
-}
-
-// telemetry only: report switch state changes over CAN (blocking itself is done by the EXTI and motor_set)
-void limit_poll(void){
-	uint8_t left  = dir_blocked(TIM_CHANNEL_3, 0);
-	uint8_t right = dir_blocked(TIM_CHANNEL_4, 1);
-	if (left != reported_left || right != reported_right){
-		reported_left = left;
-		reported_right = right;
-		CAN_PWMInterrupt();
-	}
-}
-
-void CAN_Send_QuadFrame(){
-	enc1_count = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
-	enc2_count = (uint16_t)__HAL_TIM_GET_COUNTER(&htim2);
-	angle[0] = enc1_count;
-	angle[1] = enc2_count;
-
-	tx_quad_curr.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
-	tx_quad_curr.frame.id = quad_msg;
-	tx_quad_curr.frame.dlc = 6;
-
-	tx_quad_curr.frame.data0 = angle[0] & 0xFF;
-	tx_quad_curr.frame.data1 = (angle[0] >> 8) & 0xFF; //explicit encoder
-
-//	tx_quad_curr.frame.data0 = rpm_act[0] & 0xFF;
-//	tx_quad_curr.frame.data1 = (rpm_act[0] >> 8) & 0xFF; //explicit encoder TO DECIDE WHETHER NEED TO USE RPM FOR ENCODERS OR SIMPLY QUADRATURE
-
-	tx_quad_curr.frame.data2 = angle[1] & 0xFF;
-	tx_quad_curr.frame.data3 = (angle[1] >> 8) & 0xFF; //drive encoder
-
-//	tx_quad_curr.frame.data2 = rpm_act[1] & 0xFF;
-//	tx_quad_curr.frame.data3 = (rpm_act[1] >> 8) & 0xFF; //drive encoder
-
-	tx_quad_curr.frame.data4 = adc_buf[0] & 0xFF;
-	tx_quad_curr.frame.data5 = (adc_buf[0] >> 8) & 0xFF;
-
-	if (!CANSPI_TransmitMailbox(CANSPI_TXB0, &tx_quad_curr)) tx_drop_count++; // always TXB0
-}
-
-void CAN_Heartbeat(void){
-    if (beat_pls){
-		tx_heartbeat.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
-		tx_heartbeat.frame.id = heartbeated_msg;
-		tx_heartbeat.frame.dlc = 2;
-		tx_heartbeat.frame.data0 = heartbeater & 0xFF;        // LSB
-		tx_heartbeat.frame.data1 = (heartbeater >> 8) & 0xFF; // MSB
-		beat_pls = false;
-		if (!CANSPI_Transmit(&tx_heartbeat)) tx_drop_count++;
-    }
-}
-
-void delay_us (uint16_t us){
-	__HAL_TIM_SET_COUNTER(&htim1,0);  // set the counter value a 0
-	while (__HAL_TIM_GET_COUNTER(&htim1) < us);  // wait for the counter to reach the us input in the parameter
-}
-
-void motor_set(uint32_t channel, uint16_t pwm, uint8_t dir){
-	uint32_t primask = __get_PRIMASK();
-	__disable_irq();
-	if (channel == TIM_CHANNEL_3){
-		dir_left = dir;
-		HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, dir ? GPIO_PIN_SET : GPIO_PIN_RESET);
-	}
-	else {
-		dir_right = dir;
-		HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, dir ? GPIO_PIN_SET : GPIO_PIN_RESET);
-	}
-	__HAL_TIM_SET_COMPARE(&htim5, channel, dir_blocked(channel, dir) ? 0 : pwm);
-	__set_PRIMASK(primask);
-}
-
-// Per-motor limit: left motor (CH3) is limited by PB2 only when driving dir 0,
-// right motor (CH4) is limited by PB10 only when driving dir 1.
-uint8_t dir_blocked(uint32_t channel, uint8_t dir){
-	if (channel == TIM_CHANNEL_3)
-		return (dir == 0) && (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_2) == GPIO_PIN_SET);
-	else
-		return (dir == 1) && (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_10) == GPIO_PIN_SET);
-}
-
-void motors_stop(void){
-	uint32_t primask = __get_PRIMASK();
-	__disable_irq();
-	__HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, 0);
-	__HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_4, 0);
-	__set_PRIMASK(primask);
-}
-
-//void CAN_Send_SensorCheck(void){
-//	tx_sensor_check.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
-//	tx_sensor_check.frame.id = sensor_check_msg;
-//	tx_sensor_check.frame.dlc = 2;
-//	tx_sensor_check.frame.data0 = status_as;
-//	tx_sensor_check.frame.data1 = status_bn;
-//	if (!CANSPI_Transmit(&tx_sensor_check)) tx_drop_count++;
-//}
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -293,35 +113,38 @@ int main(void)
   MX_TIM5_Init();
   MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
-
-  HAL_Delay(1000);
-  /* MCP2515 hardware acceptance filters: only the frames the main loop handles reach
-   * the RX buffers. PWM first (it gets RXB0). */
-  {
-    const uint16_t rx_ids[] = { pwm_msg_left, heartbeat_msg };
-    CANSPI_SetRxFilters(rx_ids, sizeof(rx_ids) / sizeof(rx_ids[0]));
-  }
-  CAN_checker = CANSPI_Initialize();
-  HAL_Delay(1000);
-
   HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buf, 2);
   __HAL_DMA_DISABLE_IT(hadc1.DMA_Handle, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
 
-  HAL_Delay(20);
-
-
   HAL_TIM_Base_Start(&htim1); // 1 MHz free-running counter used by delay_us()
 
-  HAL_TIM_PWM_Start(&htim5, TIM_CHANNEL_3);
-  HAL_TIM_PWM_Start(&htim5, TIM_CHANNEL_4);
+  // one motor: TIM5 CH3 + DIR1 (PA4). CH4 / DIR2 and the TIM2 encoder are not used on the LB.
+  HAL_GPIO_WritePin(DIR1_GPIO_Port, DIR1_Pin, GPIO_PIN_RESET);
+  __HAL_TIM_SET_COMPARE(&htim5, MOTOR_PWM_CH, 0);
+  HAL_TIM_PWM_Start(&htim5, MOTOR_PWM_CH);
 
-  HAL_TIM_Encoder_Start(&htim2, TIM_CHANNEL_ALL);
   HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL);
 
-  last_bussoff_check_tick = HAL_GetTick();
-  last_rpm_tick = last_bussoff_check_tick;
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_SET); // PA8 powers / enables the MCP2515 (as on the wheel boards)
+
+  HAL_Delay(1000);
+  CAN_ConfigFilters(); // accept only this node's IDs (kept for re-inits too)
+  CAN_checker = CANSPI_Initialize();
+  can_init_attempts++;
+  HAL_Delay(1000);
+
+  last_can_health_tick = HAL_GetTick();
   last_can_tx_tick = HAL_GetTick();
   last_cmd_tick = HAL_GetTick();
+
+  // frames that arrived during the ~2 s of boot delays are stale: drop them, the motor stays 0
+  // until the first PWM frame received from here on
+  CAN_FlushRx();
+
+  // watchdog last: the boot delays above (~2 s) would trip it. Fed once per loop pass.
+  iwdg_reset_seen = (RCC->CSR & RCC_CSR_IWDGRSTF) != 0;
+  RCC->CSR |= RCC_CSR_RMVF;
+  iwdg_start();
 
   /* USER CODE END 2 */
 
@@ -332,79 +155,61 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	  limit_poll();
 
-    if (CAN_failed_counter>=CAN_FAIL){
-  	  __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, 0);
-  	  __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_4, 0);
-  	  HAL_GPIO_WritePin(GPIOA,GPIO_PIN_4,0);
-  	  HAL_GPIO_WritePin(GPIOA,GPIO_PIN_5,0);
+    iwdg_feed(); // only here: a stuck loop resets the board (motor off after reset)
+
+    limit_poll(); // limit-switch state changes -> PWM_INTERRUPT frame
+
+    // MCP2515 health: one SPI read every CAN_HEALTH_PERIOD_MS. A reset / wrong mode / bus-off /
+    // dead SPI / un-ACKed TX -> fast re-init (~1-2 ms). The motor keeps its last command: the
+    // CMD_TTL_MS check below still stops it if no new PWM frame arrives. While the chip
+    // doesn't answer at all (or the boot-time init failed), retry every CAN_RECOVER_RETRY_MS.
+    {
+      uint32_t now = HAL_GetTick();
+      uint32_t period = CAN_checker ? CAN_HEALTH_PERIOD_MS : CAN_RECOVER_RETRY_MS;
+      if (now - last_can_health_tick >= period){
+        last_can_health_tick = now;
+        if (!CAN_checker || CANSPI_HealthCheck() != CANSPI_HEALTH_OK){
+          CAN_checker = CANSPI_Recover();
+          can_init_attempts++;
+          if (CAN_checker){
+            last_can_recover_tick = HAL_GetTick();
+            can_recovered_once = true;
+          }
+        }
+      }
     }
 
     if (HAL_GetTick() - last_cmd_tick >= CMD_TTL_MS){
-  	  motors_stop(); // no PWM command for either motor -> stop both
+      motor_stop(); // no PWM command -> stop the motor
     }
 
-	if (HAL_GetTick() - last_can_tx_tick >= CAN_TX_PERIOD_MS){
-	  last_can_tx_tick += CAN_TX_PERIOD_MS;
-	  if (HAL_GetTick() - last_can_tx_tick >= CAN_TX_PERIOD_MS) last_can_tx_tick = HAL_GetTick(); // resync if we fell behind
-	  	  CAN_Send_QuadFrame();
-	  }
-	if (counter==1000){
-	  HAL_GPIO_TogglePin(GPIOC,GPIO_PIN_13);
-	  counter = 0;
-	}
-
-    if (HAL_GetTick() - last_bussoff_check_tick >= BUSOFF_CHECK_PERIOD_MS){
-  	  last_bussoff_check_tick = HAL_GetTick();
-  	  if (!CAN_checker || CANSPI_isBussOff()){ // also retries a failed boot-time init
-  		  CAN_checker = CANSPI_Initialize();
-  	  }
+    if (HAL_GetTick() - last_can_tx_tick >= CAN_TX_PERIOD_MS){
+      last_can_tx_tick += CAN_TX_PERIOD_MS;
+      if (HAL_GetTick() - last_can_tx_tick >= CAN_TX_PERIOD_MS) last_can_tx_tick = HAL_GetTick(); // resync if we fell behind
+      CAN_Send_QuadFrame();
     }
 
-      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_14, CAN_checker ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    if (counter >= 1000){
+      HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
+      counter = 0;
+    }
 
-	  if (CANSPI_Receive(&rx)){
-	      if (rx.frame.id == pwm_msg_left){
-	          last_cmd_tick = HAL_GetTick();
-	          CAN_failed_counter=0;
-	          pwm_left = rx.frame.data1;
-	          dir_left = rx.frame.data0;
-	          pwm_right = rx.frame.data3;
-	          dir_right = rx.frame.data2;
-	          motor_set(TIM_CHANNEL_3, pwm_left, dir_left);
-	          motor_set(TIM_CHANNEL_4, pwm_right, dir_right);
-	      }
-	  	  else if (rx.frame.id == heartbeat_msg){
-	  		  CAN_failed_counter=0;
-	  		  heartbeater = rx.frame.data0 + rx.frame.data1;
-	  		  beat_pls = true;
-	  		  CAN_Heartbeat();
-	  	  }
-	  }
+    // SPI_debug: high = MCP2515 passed its last health check (refreshed every CAN_HEALTH_PERIOD_MS);
+    // dark while it is down, and for CAN_LED_RECOVER_OFF_MS after each recovery (a visible blink)
+    {
+      bool led_on = CAN_checker &&
+          (!can_recovered_once || HAL_GetTick() - last_can_recover_tick >= CAN_LED_RECOVER_OFF_MS);
+      HAL_GPIO_WritePin(SPI_debug_GPIO_Port, SPI_debug_Pin, led_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    }
 
-	  CANSPI_TxService(); // heartbeat / limit-switch frames -> TXB2
+    CAN_ProcessRx();
+    CANSPI_TxService(); // heartbeat replies / limit-switch frames -> TXB1 / TXB2
 
-	  /* Live RPM: signed count delta over real elapsed ms (not loop iterations) */
-	  uint32_t rpm_now = HAL_GetTick();
-	  if (rpm_now - last_rpm_tick >= RPM_PERIOD_MS){
-		  uint16_t c1 = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
-		  uint16_t c2 = (uint16_t)__HAL_TIM_GET_COUNTER(&htim2);
-		  int32_t d1 = (int16_t)(c1 - enc_last[0]);                 // TIM3: 16-bit wrap
-		  int32_t d2 = (int32_t)c2 - (int32_t)enc_last[1];          // TIM2: wraps at 5000
-		  if (d2 > 2500) d2 -= 5000; else if (d2 < -2500) d2 += 5000;
-		  int32_t dms = (int32_t)(rpm_now - last_rpm_tick);
-		  rpm_act[0] = (int16_t)(d1 * 60000 / (CPR_ENC1 * dms));
-		  rpm_act[1] = (int16_t)(d2 * 60000 / (CPR_ENC2 * dms));
-		  enc_last[0] = c1;
-		  enc_last[1] = c2;
-		  last_rpm_tick = rpm_now;
-	  }
+//    quad_rpm_update(); // velocity, disabled for now
 
-	  timer++;
-	  counter++;
-	  CAN_failed_counter++;
-	  delay_us(100);
+    counter++;
+    delay_us(100);
   }
   /* USER CODE END 3 */
 }
@@ -539,7 +344,7 @@ static void MX_SPI2_Init(void)
   hspi2.Init.CLKPolarity = SPI_POLARITY_LOW;
   hspi2.Init.CLKPhase = SPI_PHASE_1EDGE;
   hspi2.Init.NSS = SPI_NSS_SOFT;
-  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_4;
+  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_16;
   hspi2.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi2.Init.TIMode = SPI_TIMODE_DISABLE;
   hspi2.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
@@ -842,29 +647,7 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
-	// Per-motor limit switches: PB2 -> left motor (CH3) driving dir 0,
-	// PB10 -> right motor (CH4) driving dir 1. On a pressed edge, zero only that motor's PWM.
-	// Debounce: act on the first edge that reads pressed, ignore that switch's further edges for
-	// DEBOUNCE_TIME ms. An edge that reads low (contact bounce) must not start the window.
-
-	//do we need interrupt for wrist at all??
-	uint32_t now = HAL_GetTick();
-	uint32_t channel;
-	uint8_t dir;
-	if (GPIO_Pin == GPIO_PIN_2){ channel = TIM_CHANNEL_3; dir = 0; }
-	else if (GPIO_Pin == GPIO_PIN_10){ channel = TIM_CHANNEL_4; dir = 1; }
-	else return;
-	if (htim5.Instance == NULL || !dir_blocked(channel, dir)) return; // TIM5 not set up yet / bounce, not pressed
-	volatile uint32_t *last_edge = (channel == TIM_CHANNEL_3) ? &last_edge_left : &last_edge_right;
-	if (now - *last_edge < DEBOUNCE_TIME) return;
-	*last_edge = now;
-	if (channel == TIM_CHANNEL_3) limit_edges_left++; else limit_edges_right++;
-	if (((channel == TIM_CHANNEL_3) ? dir_left : dir_right) == dir && __HAL_TIM_GET_COMPARE(&htim5, channel)){
-		__HAL_TIM_SET_COMPARE(&htim5, channel, 0);
-		limit_stops++;
-	}
-}
+// HAL_GPIO_EXTI_Callback (limit switches PB2 / PB10) is in lb_peripherals.c
 /* USER CODE END 4 */
 
 /**
@@ -875,8 +658,7 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
-  TIM5->CCR3 = 0;                              /* motors off */
-  TIM5->CCR4 = 0;
+  motors_hard_off();                           /* motor off */
   GPIOA->BSRR = ((uint32_t)GPIO_PIN_4 | GPIO_PIN_5) << 16U; /* DIR low */
   __disable_irq();
   while (1)

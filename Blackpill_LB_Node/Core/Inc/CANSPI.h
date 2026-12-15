@@ -57,18 +57,39 @@ typedef union {
 #define CANSPI_MAX_RX_FILTERS 6
 bool CANSPI_SetRxFilters(const uint16_t *ids, uint8_t count);
 
-bool CANSPI_Initialize(void);
+bool CANSPI_Initialize(void);   /* boot: full SPI self-test */
+
+/* Runtime health check + recovery (see CANSPI.c). Call CANSPI_HealthCheck() every
+ * CAN_HEALTH_PERIOD_MS; on anything but CANSPI_HEALTH_OK call CANSPI_Recover(). */
+#define CANSPI_HEALTH_OK           0
+#define CANSPI_HEALTH_CONFIG_LOST  1  /* CNF1-3 not ours: the MCP2515 was reset (supply dip / RESET pin) */
+#define CANSPI_HEALTH_MODE         2  /* CNF fine, OPMOD not normal: a garbled SPI write changed the mode */
+#define CANSPI_HEALTH_BUSOFF       3  /* EFLG.TXBO */
+#define CANSPI_HEALTH_SPI_DEAD     4  /* all 0x00 / 0xFF: module unpowered or MISO dead */
+#define CANSPI_HEALTH_TX_STUCK     5  /* registers fine, TXB0 un-ACKed CANSPI_TX_STUCK_LIMIT sends in a row */
+#define CANSPI_HEALTH_REASONS      6
+#define CANSPI_HEALTH_SNAP_LEN     9  /* CNF3, CNF2, CNF1, CANINTE, CANINTF, EFLG, CANSTAT, TEC, REC */
+#define CANSPI_TX_STUCK_LIMIT      5  /* x 20 ms SENSORS period = 100 ms with no ACK from any node */
+#define CANSPI_RECOVER_TRIES       3
+uint8_t CANSPI_HealthCheck(void);
+bool CANSPI_Recover(void);
+extern volatile uint32_t canspi_health_fail[CANSPI_HEALTH_REASONS];
+extern volatile uint32_t canspi_health_glitches;
+extern volatile uint8_t  canspi_health_first[CANSPI_HEALTH_SNAP_LEN];
+extern volatile uint8_t  canspi_health_last[CANSPI_HEALTH_SNAP_LEN];
+extern volatile uint8_t  canspi_health_last_reason;
+extern volatile uint32_t canspi_recover_count;
+extern volatile uint32_t canspi_recover_fail;
 void CANSPI_Sleep(void);
 /* Transmit, with a fixed use of the 3 MCP2515 TX buffers:
- * CANSPI_TransmitMailbox(CANSPI_TXB0 / CANSPI_TXB1, msg): periodic frames, one per buffer.
- *   A frame still pending there is aborted and replaced, so the newest data goes out and a
- *   missing ACK can't block it. Returns 1 if loaded.
+ * CANSPI_TransmitMailbox(CANSPI_TXB0, msg): the periodic "latest value" frame (wheel nodes:
+ *   SENSORS). TXB0 is reserved for it. A frame still pending there is aborted and replaced,
+ *   so the newest data goes out and a missing ACK can't block it. Returns 1 if loaded.
  * CANSPI_Transmit(msg): event frames (heartbeat reply, sensor check, limit switch). Queued
- *   (4 deep) and sent in order through TXB2. Returns 0 if the queue is full.
- * CANSPI_TxService(): call once per main-loop pass, moves queued event frames into TXB2.
- * In-chip priority: TXB2 > TXB0 > TXB1. */
+ *   (4 deep) and sent through whichever of TXB1 / TXB2 is free. Returns 0 if the queue is full.
+ * CANSPI_TxService(): call once per main-loop pass, moves queued event frames into TXB1 / TXB2.
+ * In-chip priority: TXB1 = TXB2 > TXB0. */
 #define CANSPI_TXB0 0
-#define CANSPI_TXB1 1
 uint8_t CANSPI_TransmitMailbox(uint8_t txb, uCAN_MSG *tempCanMsg);
 uint8_t CANSPI_Transmit(uCAN_MSG *tempCanMsg);
 void CANSPI_TxService(void);

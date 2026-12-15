@@ -1,5 +1,6 @@
 "./Core/Src/CANSPI.o"
 "./Core/Src/MCP2515.o"
+"./Core/Src/lb_peripherals.o"
 "./Core/Src/main.o"
 "./Core/Src/stm32f4xx_hal_msp.o"
 "./Core/Src/stm32f4xx_it.o"
