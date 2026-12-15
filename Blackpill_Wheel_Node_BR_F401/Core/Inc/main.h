@@ -55,7 +55,7 @@ void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim);
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
-// Zero both motor PWMs (TIM5 CH3 steering, CH4 drive) by direct register writes: safe from
+// Zero both motor PWMs (TIM5 CH3 and CH4, whichever motor each drives) by direct register writes: safe from
 // Error_Handler and the fault handlers, where HAL state can't be trusted. TIM5 is hardware PWM
 // and would otherwise keep the last duty running while the CPU spins.
 static inline void motors_hard_off(void){

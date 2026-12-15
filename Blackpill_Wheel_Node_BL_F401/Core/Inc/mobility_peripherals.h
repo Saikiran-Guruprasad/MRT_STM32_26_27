@@ -61,6 +61,20 @@
 
 #define MAKE_ARBITRATION_ID(node, msg) (((node) << ID_SHIFT) | (msg))
 
+/* Motor outputs (TIM5 PWM) ---------------------------------------------------*/
+// PWM1 = TIM5 CH3 (PA2), PWM2 = TIM5 CH4 (PA3). The DIR pins are the same on every wheel: drive
+// DIR1 (PA4), steering DIR2 (PA5). The left wheels (FL = node 2, BL = node 4) run drive on PWM1 and
+// steering on PWM2; the right wheels (FR = node 1, BR = node 3) keep drive on PWM2, steering on PWM1.
+#if (NODE_ID == 2) || (NODE_ID == 4)
+#define DRIVE_PWM_CH TIM_CHANNEL_3
+#define STEER_PWM_CH TIM_CHANNEL_4
+#else
+#define DRIVE_PWM_CH TIM_CHANNEL_4
+#define STEER_PWM_CH TIM_CHANNEL_3
+#endif
+#define DRIVE_DIR_PIN GPIO_PIN_4
+#define STEER_DIR_PIN GPIO_PIN_5
+
 /* Quadrature encoders --------------------------------------------------------*/
 // The drive encoder comes in on TIM3 (PA6/PA7) and the steering quad on TIM2 (PA0/PA1) on the wheel
 // boards, swapped from the earlier firmware to match the rover wiring: swap back if that changes.

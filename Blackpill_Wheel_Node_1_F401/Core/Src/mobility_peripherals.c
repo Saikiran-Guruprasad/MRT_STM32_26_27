@@ -397,7 +397,7 @@ void steer_soft_limit_poll(void){
 	if (steer_cmd_sign == 0 || !steer_soft_limit_hit(steer_cmd_sign)) return;
 	uint32_t primask = __get_PRIMASK();
 	__disable_irq();
-	__HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, 0);
+	__HAL_TIM_SET_COMPARE(&htim5, STEER_PWM_CH, 0);
 	__set_PRIMASK(primask);
 	steer_cmd_sign = 0;
 	steer_soft_cut = true;
@@ -542,20 +542,20 @@ void motors_stop(void){
 	__set_PRIMASK(primask);
 }
 
-// set dir + PWM of one motor (TIM_CHANNEL_3 = explicit/steering, TIM_CHANNEL_4 = drive). Steering
-// is forced to 0 if its direction runs into a pressed limit switch; drive is never blocked.
+// set dir + PWM of one motor (STEER_PWM_CH = explicit/steering, DRIVE_PWM_CH = drive; which TIM5
+// channel each is depends on the wheel side, mobility_peripherals.h). Steering is forced to 0 if its
+// direction runs into a pressed limit switch; drive is never blocked.
 // Interrupts are off so a switch press can't land between the check and the compare write.
-// DIR pairing (CH3 -> PA5, CH4 -> PA4) is as on the working boards; confirm on the bench.
 void motor_set(uint32_t channel, uint8_t dir, uint16_t pwm){
 	uint32_t primask = __get_PRIMASK();
 	__disable_irq();
-	if (channel == TIM_CHANNEL_3){
+	if (channel == STEER_PWM_CH){
 		cmd_dir_exp = dir;
-		HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, dir);
-		__HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, dir_blocked(dir) ? 0 : pwm);
+		HAL_GPIO_WritePin(GPIOA, STEER_DIR_PIN, dir);
+		__HAL_TIM_SET_COMPARE(&htim5, STEER_PWM_CH, dir_blocked(dir) ? 0 : pwm);
 	} else {
-		HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, dir);
-		__HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_4, pwm);
+		HAL_GPIO_WritePin(GPIOA, DRIVE_DIR_PIN, dir);
+		__HAL_TIM_SET_COMPARE(&htim5, DRIVE_PWM_CH, pwm);
 	}
 	__set_PRIMASK(primask);
 }
@@ -664,8 +664,8 @@ static void motors_apply(int16_t drive, int16_t steer, uint8_t seq){
 	steer_soft_cut = steer_soft_limit_hit(steer);
 	if (steer_soft_cut) steer = 0;   // past the software limit and turning further: hold
 	steer_cmd_sign = (int8_t)((steer > 0) - (steer < 0));
-	motor_set(TIM_CHANNEL_4, duty_to_dir(drive, INVERT_DRIVE_MOTOR), duty_to_compare(drive));
-	motor_set(TIM_CHANNEL_3, duty_to_dir(steer, INVERT_STEER_MOTOR), duty_to_compare(steer)); // limit switches still block
+	motor_set(DRIVE_PWM_CH, duty_to_dir(drive, INVERT_DRIVE_MOTOR), duty_to_compare(drive));
+	motor_set(STEER_PWM_CH, duty_to_dir(steer, INVERT_STEER_MOTOR), duty_to_compare(steer)); // limit switches still block
 }
 
 // drain the MCP2515 (up to CAN_RX_MAX_PER_PASS frames): heartbeat / sensor check frames are
@@ -723,8 +723,8 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
 	if (now - *last_edge < DEBOUNCE_TIME) return;
 	*last_edge = now;
 	if (dir == 0) limit_edges_left++; else limit_edges_right++;
-	if (cmd_dir_exp == dir && __HAL_TIM_GET_COMPARE(&htim5, TIM_CHANNEL_3)){
-		__HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, 0);
+	if (cmd_dir_exp == dir && __HAL_TIM_GET_COMPARE(&htim5, STEER_PWM_CH)){
+		__HAL_TIM_SET_COMPARE(&htim5, STEER_PWM_CH, 0);
 		limit_stops++;
 	}
 }
