@@ -56,6 +56,9 @@ void CAN_Send_QuadFrame(void){
 	tx_quad_curr.frame.data6 = adc_buf[1] & 0xFF;
 	tx_quad_curr.frame.data7 = (adc_buf[1] >> 8) & 0xFF; //current 2
 
+	tx_quad_curr.frame.data6 = adc_buf[1] & 0xFF;
+	tx_quad_curr.frame.data7 = (adc_buf[1] >> 8) & 0xFF; //current 2
+
 	if (!CANSPI_TransmitMailbox(CANSPI_TXB0, &tx_quad_curr)) tx_drop_count++; // always TXB0
 }
 
@@ -102,19 +105,46 @@ void CAN_ConfigFilters(void){
 	CANSPI_SetRxFilters(ids, sizeof(ids) / sizeof(ids[0]));
 }
 
-// handle one received CAN frame, if any
+// discard whatever the MCP2515 already holds (frames received during the boot delays)
+void CAN_FlushRx(void){
+	for (int i = 0; i < CAN_RX_MAX_PER_PASS && CANSPI_messagesInBuffer(); i++){
+		(void)CANSPI_Receive(&rx);
+	}
+}
+
+// drain the MCP2515 (up to CAN_RX_MAX_PER_PASS frames): heartbeats are answered in arrival
+// order, only the newest valid PWM frame is applied, once, at the end
 void CAN_ProcessRx(void){
-	if (CANSPI_Receive(&rx)){
+	bool have_pwm = false;
+	uint8_t dir1 = 0, pwm1 = 0, dir2 = 0, pwm2 = 0;
+
+	for (int i = 0; i < CAN_RX_MAX_PER_PASS; i++){
+		if (!CANSPI_Receive(&rx)){
+			if (!CANSPI_messagesInBuffer()) break; // empty (a corrupt read just moves on to the next)
+			continue;
+		}
+		// frames shorter than the bytes they use are dropped: the missing bytes would be stale
+		// register contents from an earlier frame in that MCP2515 RX buffer
 		// PWM frame: data0 = dir 1, data1 = pwm 1, data2 = dir 2, data3 = pwm 2
 		if (rx.frame.id == pwm_msg){
-			last_cmd_tick = HAL_GetTick();
-			motor_set(TIM_CHANNEL_3, rx.frame.data0 ? 1 : 0, rx.frame.data1);
-			motor_set(TIM_CHANNEL_4, rx.frame.data2 ? 1 : 0, rx.frame.data3);
+			if (rx.frame.dlc != PWM_FRAME_DLC) continue;
+			have_pwm = true;
+			dir1 = rx.frame.data0 ? 1 : 0;
+			pwm1 = rx.frame.data1;
+			dir2 = rx.frame.data2 ? 1 : 0;
+			pwm2 = rx.frame.data3;
 		}
 		else if (rx.frame.id == heartbeat_msg){
+			if (rx.frame.dlc < 2) continue;
 			heartbeater = (uint16_t)rx.frame.data0 + rx.frame.data1;
 			CAN_Heartbeat();
 		}
+	}
+
+	if (have_pwm){
+		last_cmd_tick = HAL_GetTick();
+		motor_set(TIM_CHANNEL_3, dir1, pwm1);
+		motor_set(TIM_CHANNEL_4, dir2, pwm2);
 	}
 }
 

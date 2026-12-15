@@ -21,10 +21,18 @@
 
 #define MAKE_ARBITRATION_ID(node, msg) (((node) << 5) | (msg))
 
+#define PWM_FRAME_DLC 4            // dir 1, pwm 1, dir 2, pwm 2 (ROS wrist.yaml "motors", length 4)
+
 /* Timing --------------------------------------------------------------------*/
-#define CAN_TX_PERIOD_MS 200       // 5 Hz telemetry
+#define CAN_TX_PERIOD_MS 20        // 50 Hz telemetry, same as the wheel nodes (BOARD_PERIOD_MS)
 #define CMD_TTL_MS 200             // both motors stop if no PWM command arrives within this time
-#define BUSOFF_CHECK_PERIOD_MS 200
+#define CAN_RX_MAX_PER_PASS 8      // CAN_ProcessRx drains at most this many frames per main-loop pass
+// MCP2515 health: one 7-register SPI read every CAN_HEALTH_PERIOD_MS (catches a chip reset, a
+// wrong mode, bus-off, dead SPI or an un-ACKed TXB0) -> CANSPI_Recover(). Same as the wheel nodes.
+// After a failed recovery (chip not answering) the next attempt waits CAN_RECOVER_RETRY_MS.
+#define CAN_HEALTH_PERIOD_MS 10
+#define CAN_RECOVER_RETRY_MS 100
+#define CAN_LED_RECOVER_OFF_MS 200 // SPI_debug LED goes dark this long after each recovery (visible blink)
 
 /* Velocity (disabled for now) -----------------------------------------------*/
 //#define CPR (1000*4)
@@ -48,6 +56,7 @@ extern volatile uint32_t last_cmd_tick;
 void CAN_Send_QuadFrame(void);
 void CAN_Heartbeat(void);
 void CAN_ProcessRx(void);
+void CAN_FlushRx(void);
 void CAN_ConfigFilters(void);
 
 // motors

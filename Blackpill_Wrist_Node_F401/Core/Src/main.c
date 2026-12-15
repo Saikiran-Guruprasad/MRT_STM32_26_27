@@ -54,7 +54,10 @@ UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
 static uint32_t last_can_tx_tick = 0;
-static uint32_t last_bussoff_check_tick = 0;
+static uint32_t last_can_health_tick = 0;
+static uint32_t last_can_recover_tick = 0;
+static bool can_recovered_once = false;
+static volatile bool iwdg_reset_seen = false; // the last reset came from the watchdog (debugger)
 static volatile uint32_t counter = 0;
 /* USER CODE END PV */
 
@@ -129,15 +132,26 @@ int main(void)
   HAL_TIM_Encoder_Start(&htim2, TIM_CHANNEL_ALL);
   HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL);
 
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_SET); // PA8 powers / enables the MCP2515 (as on the wheel boards)
+
   HAL_Delay(1000);
-  CAN_ConfigFilters(); // accept only this node's IDs (kept for bus-off re-inits too)
+  CAN_ConfigFilters(); // accept only this node's IDs (kept for re-inits too)
   CAN_checker = CANSPI_Initialize();
   can_init_attempts++;
   HAL_Delay(1000);
 
-  last_bussoff_check_tick = HAL_GetTick();
+  last_can_health_tick = HAL_GetTick();
   last_can_tx_tick = HAL_GetTick();
   last_cmd_tick = HAL_GetTick();
+
+  // frames that arrived during the ~2 s of boot delays are stale: drop them, motors stay 0
+  // until the first PWM frame received from here on
+  CAN_FlushRx();
+
+  // watchdog last: the boot delays above (~2 s) would trip it. Fed once per loop pass.
+  iwdg_reset_seen = (RCC->CSR & RCC_CSR_IWDGRSTF) != 0;
+  RCC->CSR |= RCC_CSR_RMVF;
+  iwdg_start();
 
   /* USER CODE END 2 */
 
@@ -149,11 +163,25 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 
-    if (HAL_GetTick() - last_bussoff_check_tick >= BUSOFF_CHECK_PERIOD_MS){
-      last_bussoff_check_tick = HAL_GetTick();
-      if (!CAN_checker || CANSPI_isBussOff()){
-        CAN_checker = CANSPI_Initialize(); // also retries a failed boot-time init
-        can_init_attempts++;
+    iwdg_feed(); // only here: a stuck loop resets the board (motors off after reset)
+
+    // MCP2515 health: one SPI read every CAN_HEALTH_PERIOD_MS. A reset / wrong mode / bus-off /
+    // dead SPI / un-ACKed TX -> fast re-init (~1-2 ms). The motors keep their last command: the
+    // CMD_TTL_MS check below still stops them if no new PWM frame arrives. While the chip
+    // doesn't answer at all (or the boot-time init failed), retry every CAN_RECOVER_RETRY_MS.
+    {
+      uint32_t now = HAL_GetTick();
+      uint32_t period = CAN_checker ? CAN_HEALTH_PERIOD_MS : CAN_RECOVER_RETRY_MS;
+      if (now - last_can_health_tick >= period){
+        last_can_health_tick = now;
+        if (!CAN_checker || CANSPI_HealthCheck() != CANSPI_HEALTH_OK){
+          CAN_checker = CANSPI_Recover();
+          can_init_attempts++;
+          if (CAN_checker){
+            last_can_recover_tick = HAL_GetTick();
+            can_recovered_once = true;
+          }
+        }
       }
     }
 
@@ -172,10 +200,16 @@ int main(void)
       counter = 0;
     }
 
-    HAL_GPIO_WritePin(SPI_debug_GPIO_Port, SPI_debug_Pin, CAN_checker ? GPIO_PIN_SET : GPIO_PIN_RESET); // high = MCP2515 up
+    // SPI_debug: high = MCP2515 passed its last health check (refreshed every CAN_HEALTH_PERIOD_MS);
+    // dark while it is down, and for CAN_LED_RECOVER_OFF_MS after each recovery (a visible blink)
+    {
+      bool led_on = CAN_checker &&
+          (!can_recovered_once || HAL_GetTick() - last_can_recover_tick >= CAN_LED_RECOVER_OFF_MS);
+      HAL_GPIO_WritePin(SPI_debug_GPIO_Port, SPI_debug_Pin, led_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    }
 
     CAN_ProcessRx();
-    CANSPI_TxService(); // heartbeat replies -> TXB2
+    CANSPI_TxService(); // heartbeat replies -> TXB1 / TXB2
 
 //    quad_rpm_update(); // velocity, disabled for now
 
@@ -649,8 +683,7 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
-  TIM5->CCR3 = 0;                              /* motors off */
-  TIM5->CCR4 = 0;
+  motors_hard_off();                           /* motors off */
   GPIOA->BSRR = ((uint32_t)GPIO_PIN_4 | GPIO_PIN_5) << 16U; /* DIR low */
   __disable_irq();
   while (1)
