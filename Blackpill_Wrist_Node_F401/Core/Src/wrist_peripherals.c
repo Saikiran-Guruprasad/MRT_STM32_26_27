@@ -1,17 +1,14 @@
 /**
   * @file    wrist_peripherals.c
-  * @brief   Wrist node application layer: CAN frames (quad + current telemetry, heartbeat),
+  * @brief   Wrist node application layer: CAN frames (one sensor frame per motor, heartbeat),
   *          PWM command handling and motor control.
   */
 #include "wrist_peripherals.h"
 
 /* State ---------------------------------------------------------------------*/
-volatile uint16_t adc_buf[2]; // written by ADC DMA (circular): [0] = curr 1 (PB0), [1] = curr 2 (PB1)
+volatile uint16_t adc_buf[2]; // written by ADC DMA (circular): [0] = left current (PB0), [1] = right current (PB1)
 
-uint16_t enc1_count; // TIM3, motor 1 (OUTA1/OUTB1)
-uint16_t enc2_count; // TIM2, motor 2 (OUTA2/OUTB2)
-
-uCAN_MSG tx_quad_curr;
+uCAN_MSG tx_motor;
 uCAN_MSG tx_heartbeat;
 uCAN_MSG rx;
 
@@ -22,44 +19,38 @@ volatile bool CAN_checker = false;
 volatile uint32_t can_init_attempts = 0;
 
 uint16_t pwm_msg = MAKE_ARBITRATION_ID(wrist, PWM);
-uint16_t quad_msg = MAKE_ARBITRATION_ID(wrist, QUAD_DATA);
+uint16_t motor_left_msg = MAKE_ARBITRATION_ID(wrist, MOTOR_LEFT_SENSORS);
+uint16_t motor_right_msg = MAKE_ARBITRATION_ID(wrist, MOTOR_RIGHT_SENSORS);
 uint16_t heartbeat_msg = MAKE_ARBITRATION_ID(wrist, HEARTBEAT);
 uint16_t heartbeated_msg = MAKE_ARBITRATION_ID(wrist, HEARTBEATED);
 
-// Velocity (disabled for now)
-//int16_t rpm_act[2] = {0,0};          // signed RPM, updated every RPM_PERIOD_MS
-//static uint16_t enc_last[2] = {0,0};
-//static uint32_t last_rpm_tick = 0;
-
 /* Functions -----------------------------------------------------------------*/
-void CAN_Send_QuadFrame(void){
-	enc1_count = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
-	enc2_count = (uint16_t)__HAL_TIM_GET_COUNTER(&htim2);
+// One motor's sensor frame, raw values only, same layout as the wheel nodes:
+// data0 = board time (6 bits), no switches on this board, data1 = current, data2-3 = encoder count,
+// data4-5 = magnet, data6-7 = rate (this board has no magnet or gyro)
+static void send_motor(uint8_t mailbox, uint16_t id, uint8_t time, uint16_t adc, uint16_t enc){
+	tx_motor.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
+	tx_motor.frame.id = id;
+	tx_motor.frame.dlc = 8;
+	tx_motor.frame.data0 = time;
+	tx_motor.frame.data1 = adc >> 4;   // raw current, top 8 of the 12 ADC bits
+	tx_motor.frame.data2 = enc & 0xFF;
+	tx_motor.frame.data3 = enc >> 8;
+	tx_motor.frame.data4 = MAGNET_INVALID & 0xFF;
+	tx_motor.frame.data5 = MAGNET_INVALID >> 8;
+	tx_motor.frame.data6 = (uint16_t)RATE_INVALID & 0xFF;
+	tx_motor.frame.data7 = (uint16_t)RATE_INVALID >> 8;
+	if (!CANSPI_TransmitMailbox(mailbox, &tx_motor)) tx_drop_count++;
+}
 
-	tx_quad_curr.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
-	tx_quad_curr.frame.id = quad_msg;
-	tx_quad_curr.frame.dlc = 8;
+// left motor in TXB0, right motor in TXB1
+void CAN_Send_Msgs(void){
+	uint8_t time = HAL_GetTick() & 0x3F;
+	uint16_t enc_left = (uint16_t)__HAL_TIM_GET_COUNTER(&LEFT_QUAD_TIM);
+	uint16_t enc_right = (uint16_t)__HAL_TIM_GET_COUNTER(&RIGHT_QUAD_TIM);
 
-	tx_quad_curr.frame.data0 = enc1_count & 0xFF;
-	tx_quad_curr.frame.data1 = (enc1_count >> 8) & 0xFF; //encoder 1
-//	tx_quad_curr.frame.data0 = rpm_act[0] & 0xFF;
-//	tx_quad_curr.frame.data1 = (rpm_act[0] >> 8) & 0xFF; //encoder 1 as RPM
-
-	tx_quad_curr.frame.data2 = enc2_count & 0xFF;
-	tx_quad_curr.frame.data3 = (enc2_count >> 8) & 0xFF; //encoder 2
-//	tx_quad_curr.frame.data2 = rpm_act[1] & 0xFF;
-//	tx_quad_curr.frame.data3 = (rpm_act[1] >> 8) & 0xFF; //encoder 2 as RPM
-
-	tx_quad_curr.frame.data4 = adc_buf[0] & 0xFF;
-	tx_quad_curr.frame.data5 = (adc_buf[0] >> 8) & 0xFF; //current 1
-
-	tx_quad_curr.frame.data6 = adc_buf[1] & 0xFF;
-	tx_quad_curr.frame.data7 = (adc_buf[1] >> 8) & 0xFF; //current 2
-
-	tx_quad_curr.frame.data6 = adc_buf[1] & 0xFF;
-	tx_quad_curr.frame.data7 = (adc_buf[1] >> 8) & 0xFF; //current 2
-
-	if (!CANSPI_TransmitMailbox(CANSPI_TXB0, &tx_quad_curr)) tx_drop_count++; // always TXB0
+	send_motor(CANSPI_TXB0, motor_left_msg, time, adc_buf[0], enc_left);
+	send_motor(CANSPI_TXB1, motor_right_msg, time, adc_buf[1], enc_right);
 }
 
 void CAN_Heartbeat(void){
@@ -85,11 +76,11 @@ void motors_stop(void){
 	__set_PRIMASK(primask);
 }
 
-// set dir + PWM of one motor (TIM_CHANNEL_3 = motor 1 / DIR1 PA4, TIM_CHANNEL_4 = motor 2 / DIR2 PA5)
+// set dir + PWM of one motor (LEFT_PWM_CH with DIR1 PA4, RIGHT_PWM_CH with DIR2 PA5)
 void motor_set(uint32_t channel, uint8_t dir, uint16_t pwm){
 	uint32_t primask = __get_PRIMASK();
 	__disable_irq();
-	if (channel == TIM_CHANNEL_3){
+	if (channel == LEFT_PWM_CH){
 		HAL_GPIO_WritePin(DIR1_GPIO_Port, DIR1_Pin, dir ? GPIO_PIN_SET : GPIO_PIN_RESET);
 	} else {
 		HAL_GPIO_WritePin(DIR2_GPIO_Port, DIR2_Pin, dir ? GPIO_PIN_SET : GPIO_PIN_RESET);
@@ -116,7 +107,7 @@ void CAN_FlushRx(void){
 // order, only the newest valid PWM frame is applied, once, at the end
 void CAN_ProcessRx(void){
 	bool have_pwm = false;
-	uint8_t dir1 = 0, pwm1 = 0, dir2 = 0, pwm2 = 0;
+	uint8_t dir_left = 0, pwm_left = 0, dir_right = 0, pwm_right = 0;
 
 	for (int i = 0; i < CAN_RX_MAX_PER_PASS; i++){
 		if (!CANSPI_Receive(&rx)){
@@ -125,14 +116,14 @@ void CAN_ProcessRx(void){
 		}
 		// frames shorter than the bytes they use are dropped: the missing bytes would be stale
 		// register contents from an earlier frame in that MCP2515 RX buffer
-		// PWM frame: data0 = dir 1, data1 = pwm 1, data2 = dir 2, data3 = pwm 2
+		// PWM frame: data0 = left dir, data1 = left pwm, data2 = right dir, data3 = right pwm
 		if (rx.frame.id == pwm_msg){
 			if (rx.frame.dlc != PWM_FRAME_DLC) continue;
 			have_pwm = true;
-			dir1 = rx.frame.data0 ? 1 : 0;
-			pwm1 = rx.frame.data1;
-			dir2 = rx.frame.data2 ? 1 : 0;
-			pwm2 = rx.frame.data3;
+			dir_left = rx.frame.data0 ? 1 : 0;
+			pwm_left = rx.frame.data1;
+			dir_right = rx.frame.data2 ? 1 : 0;
+			pwm_right = rx.frame.data3;
 		}
 		else if (rx.frame.id == heartbeat_msg){
 			if (rx.frame.dlc < 2) continue;
@@ -143,24 +134,7 @@ void CAN_ProcessRx(void){
 
 	if (have_pwm){
 		last_cmd_tick = HAL_GetTick();
-		motor_set(TIM_CHANNEL_3, dir1, pwm1);
-		motor_set(TIM_CHANNEL_4, dir2, pwm2);
+		motor_set(LEFT_PWM_CH, dir_left, pwm_left);
+		motor_set(RIGHT_PWM_CH, dir_right, pwm_right);
 	}
 }
-
-// Live RPM: signed count delta over real elapsed ms (disabled for now; also re-enable the
-// defines in wrist_peripherals.h, the state above and the call in main.c)
-//void quad_rpm_update(void){
-//	uint32_t now = HAL_GetTick();
-//	if (now - last_rpm_tick < RPM_PERIOD_MS) return;
-//	uint16_t c1 = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
-//	uint16_t c2 = (uint16_t)__HAL_TIM_GET_COUNTER(&htim2);
-//	int32_t d1 = (int16_t)(c1 - enc_last[0]);
-//	int32_t d2 = (int16_t)(c2 - enc_last[1]);
-//	int32_t dms = (int32_t)(now - last_rpm_tick);
-//	rpm_act[0] = (int16_t)(d1 * 60000 / (CPR * dms));
-//	rpm_act[1] = (int16_t)(d2 * 60000 / (CPR * dms));
-//	enc_last[0] = c1;
-//	enc_last[1] = c2;
-//	last_rpm_tick = now;
-//}

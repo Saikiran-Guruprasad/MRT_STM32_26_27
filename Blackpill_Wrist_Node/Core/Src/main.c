@@ -188,7 +188,7 @@ int main(void)
     if (HAL_GetTick() - last_can_tx_tick >= CAN_TX_PERIOD_MS){
       last_can_tx_tick += CAN_TX_PERIOD_MS;
       if (HAL_GetTick() - last_can_tx_tick >= CAN_TX_PERIOD_MS) last_can_tx_tick = HAL_GetTick(); // resync if we fell behind
-      CAN_Send_QuadFrame();
+      CAN_Send_Msgs();
     }
 
     if (counter >= 1000){
@@ -205,9 +205,7 @@ int main(void)
     }
 
     CAN_ProcessRx();
-    CANSPI_TxService(); // heartbeat replies -> TXB1 / TXB2
-
-//    quad_rpm_update(); // velocity, disabled for now
+    CANSPI_TxService(); // heartbeat replies -> TXB2
 
     counter++;
     delay_us(100);
