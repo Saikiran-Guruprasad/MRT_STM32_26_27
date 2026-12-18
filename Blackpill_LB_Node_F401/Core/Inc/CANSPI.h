@@ -69,7 +69,7 @@ bool CANSPI_Initialize(void);   /* boot: full SPI self-test */
 #define CANSPI_HEALTH_TX_STUCK     5  /* registers fine, TXB0 un-ACKed CANSPI_TX_STUCK_LIMIT sends in a row */
 #define CANSPI_HEALTH_REASONS      6
 #define CANSPI_HEALTH_SNAP_LEN     9  /* CNF3, CNF2, CNF1, CANINTE, CANINTF, EFLG, CANSTAT, TEC, REC */
-#define CANSPI_TX_STUCK_LIMIT      5  /* x 20 ms SENSORS period = 100 ms with no ACK from any node */
+#define CANSPI_TX_STUCK_LIMIT      5  /* x 10 ms sensor period = 50 ms with no ACK from any node */
 #define CANSPI_RECOVER_TRIES       3
 uint8_t CANSPI_HealthCheck(void);
 bool CANSPI_Recover(void);

@@ -158,8 +158,6 @@ int main(void)
 
     iwdg_feed(); // only here: a stuck loop resets the board (motor off after reset)
 
-    limit_poll(); // limit-switch state changes -> PWM_INTERRUPT frame
-
     // MCP2515 health: one SPI read every CAN_HEALTH_PERIOD_MS. A reset / wrong mode / bus-off /
     // dead SPI / un-ACKed TX -> fast re-init (~1-2 ms). The motor keeps its last command: the
     // CMD_TTL_MS check below still stops it if no new PWM frame arrives. While the chip
@@ -187,7 +185,7 @@ int main(void)
     if (HAL_GetTick() - last_can_tx_tick >= CAN_TX_PERIOD_MS){
       last_can_tx_tick += CAN_TX_PERIOD_MS;
       if (HAL_GetTick() - last_can_tx_tick >= CAN_TX_PERIOD_MS) last_can_tx_tick = HAL_GetTick(); // resync if we fell behind
-      CAN_Send_QuadFrame();
+      CAN_Send_Msgs();
     }
 
     if (counter >= 1000){
@@ -204,9 +202,7 @@ int main(void)
     }
 
     CAN_ProcessRx();
-    CANSPI_TxService(); // heartbeat replies / limit-switch frames -> TXB1 / TXB2
-
-//    quad_rpm_update(); // velocity, disabled for now
+    CANSPI_TxService(); // heartbeat replies -> TXB1 / TXB2
 
     counter++;
     delay_us(100);

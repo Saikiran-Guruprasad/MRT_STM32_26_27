@@ -1,7 +1,7 @@
 /**
   * @file    lb_peripherals.c
-  * @brief   Link base (LB) node application layer: CAN frames (quad + current telemetry,
-  *          heartbeat, limit switches), PWM command handling, motor control and the
+  * @brief   Link base (LB) node application layer: CAN frames (motor sensor frame,
+  *          heartbeat), PWM command handling, motor control and the
   *          limit-switch interrupt.
   */
 #include "lb_peripherals.h"
@@ -9,11 +9,8 @@
 /* State ---------------------------------------------------------------------*/
 volatile uint16_t adc_buf[2]; // written by ADC DMA (circular): [0] = current (PB0), [1] = PB1 (not sent)
 
-uint16_t enc_count; // TIM3, the motor's only encoder
-
-uCAN_MSG tx_quad_curr;
+uCAN_MSG tx_motor1;
 uCAN_MSG tx_heartbeat;
-uCAN_MSG tx_pwminterrupt;
 uCAN_MSG rx;
 
 static volatile uint16_t heartbeater = 0;
@@ -28,36 +25,31 @@ static volatile uint8_t dir_cmd = 0; // last commanded direction (read by the EX
 static volatile uint32_t last_edge_dir0 = 0, last_edge_dir1 = 0;
 static volatile uint32_t limit_edges_dir0 = 0, limit_edges_dir1 = 0;
 static volatile uint32_t limit_stops = 0;
-static uint8_t reported_dir0 = 0, reported_dir1 = 0; // last limit-switch state sent in PWM_INTERRUPT
 
 uint16_t pwm_msg = MAKE_ARBITRATION_ID(lb, PWM);
-uint16_t quad_msg = MAKE_ARBITRATION_ID(lb, QUAD_DATA);
+uint16_t motor1_msg = MAKE_ARBITRATION_ID(lb, MOTOR1_SENSORS);
 uint16_t heartbeat_msg = MAKE_ARBITRATION_ID(lb, HEARTBEAT);
 uint16_t heartbeated_msg = MAKE_ARBITRATION_ID(lb, HEARTBEATED);
-uint16_t pwminterrupted_msg = MAKE_ARBITRATION_ID(lb, PWM_INTERRUPT);
-
-// Velocity (disabled for now)
-//int16_t rpm_act = 0;                 // signed RPM, updated every RPM_PERIOD_MS
-//static uint16_t enc_last = 0;
-//static uint32_t last_rpm_tick = 0;
 
 /* CAN frames ----------------------------------------------------------------*/
-void CAN_Send_QuadFrame(void){
-	enc_count = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
+// Motor sensor frame, raw values only, same layout as the wheel nodes:
+// data0 = board time (6 bits) + switches (bit 6 = PB2, bit 7 = PB10), data1 = current,
+// data2-3 = encoder count, data4-5 = magnet, data6-7 = rate (this board has no magnet or gyro)
+void CAN_Send_Msgs(void){
+	uint16_t enc = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
 
-	tx_quad_curr.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
-	tx_quad_curr.frame.id = quad_msg;
-	tx_quad_curr.frame.dlc = 4;
-
-	tx_quad_curr.frame.data0 = enc_count & 0xFF;
-	tx_quad_curr.frame.data1 = (enc_count >> 8) & 0xFF; //encoder
-//	tx_quad_curr.frame.data0 = rpm_act & 0xFF;
-//	tx_quad_curr.frame.data1 = (rpm_act >> 8) & 0xFF; //encoder as RPM
-
-	tx_quad_curr.frame.data2 = adc_buf[0] & 0xFF;
-	tx_quad_curr.frame.data3 = (adc_buf[0] >> 8) & 0xFF; //current
-
-	if (!CANSPI_TransmitMailbox(CANSPI_TXB0, &tx_quad_curr)) tx_drop_count++; // always TXB0
+	tx_motor1.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
+	tx_motor1.frame.id = motor1_msg;
+	tx_motor1.frame.dlc = 8;
+	tx_motor1.frame.data0 = (HAL_GetTick() & 0x3F) | (dir_blocked(0) << 6) | (dir_blocked(1) << 7);
+	tx_motor1.frame.data1 = adc_buf[0] >> 4;   // raw current, top 8 of the 12 ADC bits
+	tx_motor1.frame.data2 = enc & 0xFF;
+	tx_motor1.frame.data3 = enc >> 8;
+	tx_motor1.frame.data4 = MAGNET_INVALID & 0xFF;
+	tx_motor1.frame.data5 = MAGNET_INVALID >> 8;
+	tx_motor1.frame.data6 = (uint16_t)RATE_INVALID & 0xFF;
+	tx_motor1.frame.data7 = (uint16_t)RATE_INVALID >> 8;
+	if (!CANSPI_TransmitMailbox(CANSPI_TXB0, &tx_motor1)) tx_drop_count++;   // always TXB0
 }
 
 void CAN_Heartbeat(void){
@@ -67,16 +59,6 @@ void CAN_Heartbeat(void){
 	tx_heartbeat.frame.data0 = heartbeater & 0xFF;        // LSB
 	tx_heartbeat.frame.data1 = (heartbeater >> 8) & 0xFF; // MSB
 	if (!CANSPI_Transmit(&tx_heartbeat)) tx_drop_count++;
-}
-
-// data0 = switch PB2 (stops dir 0), data1 = switch PB10 (stops dir 1), 1 = pressed
-void CAN_PWMInterrupt(void){
-	tx_pwminterrupt.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
-	tx_pwminterrupt.frame.id = pwminterrupted_msg;
-	tx_pwminterrupt.frame.dlc = 2;
-	tx_pwminterrupt.frame.data0 = reported_dir0;
-	tx_pwminterrupt.frame.data1 = reported_dir1;
-	if (!CANSPI_Transmit(&tx_pwminterrupt)) tx_drop_count++;
 }
 
 // MCP2515 hardware acceptance filters: only the frames CAN_ProcessRx() handles reach
@@ -160,17 +142,6 @@ void motor_set(uint8_t dir, uint16_t pwm){
 	__set_PRIMASK(primask);
 }
 
-// telemetry only: report switch state changes over CAN (blocking itself is done by the EXTI and motor_set)
-void limit_poll(void){
-	uint8_t at_dir0 = dir_blocked(0);
-	uint8_t at_dir1 = dir_blocked(1);
-	if (at_dir0 != reported_dir0 || at_dir1 != reported_dir1){
-		reported_dir0 = at_dir0;
-		reported_dir1 = at_dir1;
-		CAN_PWMInterrupt();
-	}
-}
-
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
 	// Both switches limit the one motor: PB2 the end of direction 0, PB10 the end of direction 1.
 	// On a pressed edge, zero the PWM when the motor is driving into that switch.
@@ -191,16 +162,3 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
 		limit_stops++;
 	}
 }
-
-// Live RPM: signed count delta over real elapsed ms (disabled for now; also re-enable the
-// defines in lb_peripherals.h, the state above and the call in main.c)
-//void quad_rpm_update(void){
-//	uint32_t now = HAL_GetTick();
-//	if (now - last_rpm_tick < RPM_PERIOD_MS) return;
-//	uint16_t c = (uint16_t)__HAL_TIM_GET_COUNTER(&htim3);
-//	int32_t d = (int16_t)(c - enc_last);                      // TIM3: 16-bit wrap
-//	int32_t dms = (int32_t)(now - last_rpm_tick);
-//	rpm_act = (int16_t)(d * 60000 / (CPR_ENC * dms));
-//	enc_last = c;
-//	last_rpm_tick = now;
-//}

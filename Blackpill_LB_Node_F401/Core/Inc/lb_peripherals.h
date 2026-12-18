@@ -17,8 +17,7 @@
 
 #define HEARTBEAT 0b00000      //heartbeat received
 #define HEARTBEATED 0b00001    //heartbeat sent back
-#define QUAD_DATA 0b00010      //quad encoder + current sensor
-#define PWM_INTERRUPT 0b01010  //limit-switch state (sent on change)
+#define MOTOR1_SENSORS 0b01100 //motor sensor frame, type 12, same layout as the wheel nodes
 #define PWM 0b10010            //PWM for the motor
 
 #define MAKE_ARBITRATION_ID(node, msg) (((node) << 5) | (msg))
@@ -26,6 +25,10 @@
 // PWM frame: data0 = dir, data1 = pwm. Only those 2 bytes are used; a longer frame is accepted and
 // the rest ignored (ROS base.yaml "motors" still sends 4 bytes, the 2nd motor's dir + pwm).
 #define PWM_FRAME_MIN_DLC 2
+
+// Sent for sensors this board doesn't have, read as NaN (same values as the wheel nodes)
+#define MAGNET_INVALID 0xFFFF
+#define RATE_INVALID (-32768)
 
 /* Motor and limit switches --------------------------------------------------*/
 // One motor: TIM5 CH3 (PA2) + DIR1 (PA4). TIM5 CH4 / DIR2 (PA5) and the TIM2 encoder are not used.
@@ -36,7 +39,7 @@
 #define DEBOUNCE_TIME 20           // ms, PLACEHOLDER: set to the switch's bounce time
 
 /* Timing --------------------------------------------------------------------*/
-#define CAN_TX_PERIOD_MS 20        // 50 Hz telemetry, same as the wheel and wrist nodes
+#define CAN_TX_PERIOD_MS 10        // 100 Hz sensor frame, same as the wheel nodes
 #define CMD_TTL_MS 200             // the motor stops if no PWM command arrives within this time
 #define CAN_RX_MAX_PER_PASS 8      // CAN_ProcessRx drains at most this many frames per main-loop pass
 // MCP2515 health: one 7-register SPI read every CAN_HEALTH_PERIOD_MS (catches a chip reset, a
@@ -45,10 +48,6 @@
 #define CAN_HEALTH_PERIOD_MS 10
 #define CAN_RECOVER_RETRY_MS 100
 #define CAN_LED_RECOVER_OFF_MS 200 // SPI_debug LED goes dark this long after each recovery (visible blink)
-
-/* Velocity (disabled for now) -----------------------------------------------*/
-//#define CPR_ENC (1000*4)         // TIM3 encoder, the motor's only encoder
-//#define RPM_PERIOD_MS 50
 
 /* CubeMX handles (defined in main.c) ----------------------------------------*/
 extern ADC_HandleTypeDef hadc1;
@@ -64,9 +63,8 @@ extern volatile uint32_t last_cmd_tick;
 
 /* Functions -----------------------------------------------------------------*/
 // CAN
-void CAN_Send_QuadFrame(void);
+void CAN_Send_Msgs(void);
 void CAN_Heartbeat(void);
-void CAN_PWMInterrupt(void);
 void CAN_ProcessRx(void);
 void CAN_FlushRx(void);
 void CAN_ConfigFilters(void);
@@ -75,10 +73,8 @@ void CAN_ConfigFilters(void);
 void motor_stop(void);
 void motor_set(uint8_t dir, uint16_t pwm);
 uint8_t dir_blocked(uint8_t dir);
-void limit_poll(void);
 
 // misc
 void delay_us(uint16_t us);
-//void quad_rpm_update(void);
 
 #endif /* __LB_PERIPHERALS_H */
