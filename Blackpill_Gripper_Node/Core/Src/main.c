@@ -21,17 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include <stdlib.h>
-#include <stdio.h>
-#include <string.h>
-#include <stdbool.h>
-/*
- * MCP2515-over-SPI2 driver, same library used by the rest of the rover's
- * CAN nodes. Provides uCAN_MSG, dSTANDARD_CAN_MSG_ID_2_0B, and
- * CANSPI_Initialize/Transmit/Receive().
- */
-#include "CANSPI.h"
-#include "MCP2515.h"
+#include "gripper_peripherals.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -41,55 +31,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-/*
- * ---- CAN arbitration IDs ----
- * Same scheme as the other STM32 nodes: (node << 5) | msg, 5-bit msg type.
- * msg-type values are the wrist node's set.
- */
-#define gripper 10
 
-#define CAN_FAIL 10000
-
-#define SENSOR_DATA   0b00010  /* SEND QUAD/CURRENT DATAS */
-#define SENSORS_CHECK 0b11111  /* SENSOR CHECK AT BEGINNING */
-
-#define HEARTBEAT     0b00000  /* HEARTBEAT RECEIVED */
-#define HEARTBEATED   0b00001  /* HEARTBEAT SENT */
-
-#define GRIPPER_PWM   0b10010  /* GRIPPER COMMAND TO BE RECEIVED */
-
-#define MAKE_ARBITRATION_ID(node, msg) (((node) << 5) | (msg))
-
-#define gripper_command_msg  MAKE_ARBITRATION_ID(gripper, GRIPPER_PWM)
-#define sensor_data_msg      MAKE_ARBITRATION_ID(gripper, SENSOR_DATA)
-#define heartbeat_msg        MAKE_ARBITRATION_ID(gripper, HEARTBEAT)
-#define heartbeated_msg      MAKE_ARBITRATION_ID(gripper, HEARTBEATED)
-#define sensor_check_msg     MAKE_ARBITRATION_ID(gripper, SENSORS_CHECK)
-
-/* Watchdog: if this many main-loop iterations pass with no CAN frame
- * received at all, assume the bus/supervisor is gone and zero the outputs.
- * The next gripper command drives them again. */
-#define CAN_FAILED_THRESHOLD       CAN_FAIL
-
-/* N20 stops if no gripper command arrives within this time. The servo is not
- * affected and holds its last position. */
-#define CMD_TTL_MS                 200U
-
-/* How often to check for bus-off / retry a failed CAN init. */
-#define BUSOFF_CHECK_PERIOD_MS     200U
-
-/* Sensor telemetry (GripperEncoders equivalent) broadcast period. */
-#define SENSOR_BROADCAST_PERIOD_MS 50U
-
-/* PWM: TIM5 CH3 (PA2, N20) as configured in the .ioc:
- * 72MHz APB1 timer clock, PSC=71 -> 1MHz (1us/tick), ARR=999 -> 1kHz.
- * Servo (PA3) runs on TIM9 CH2 (AF3), set up in Servo_Init(): 72MHz APB2
- * timer clock, PSC=71 -> 1us/tick, ARR=19999 -> 50Hz, pulse 1000-2000us.
- */
-#define PWM_PERIOD_TICKS           1000U  /* ARR+1 */
-#define SERVO_MIN_US               1000U
-#define SERVO_MAX_US               2000U
-#define SERVO_PERIOD_TICKS         20000U /* ARR+1, 50Hz at 1us/tick */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -109,45 +51,12 @@ TIM_HandleTypeDef htim3;
 TIM_HandleTypeDef htim5;
 
 /* USER CODE BEGIN PV */
-/*
- * Gripper CAN protocol (matches gripperrr.py's GripperPositionCommand /
- * GripperEncoders exactly):
- *
- * ROS -> STM32 (gripper_command_msg, dlc=2 or 3):
- *   data0 = dcm1  N20 motor command, 0-255 raw byte  -> TIM5_CH3 (PA2)
- *   data1 = dcm2  Servo command,     0-255 raw byte  -> TIM9_CH2 (PA3), 1-2ms pulse at 50Hz
- *   data2 = N20 direction, optional (dlc>=3): 0 = forward, non-zero = reverse -> DIR1 (PA4).
- *           With dlc=2 the direction stays forward (0).
- *
- * STM32 -> ROS (sensor_data_msg, dlc=5, every SENSOR_BROADCAST_PERIOD_MS):
- *   data0 = quad_1     TIM2 quadrature encoder (PA0/PA1), low byte of count
- *   data1 = quad_2     TIM3 quadrature encoder (PA6/PA7), low byte of count
- *   data2 = acs_1      ADC1 ch8 (PB0) current sensor, low byte (12-bit)
- *   data3 = acs_2      ADC1 ch9 (PB1) current sensor, low byte (12-bit)
- *   data4 = up_check   always 0 - no discrete status/limit-switch bits
- *                      are defined for this node
- */
-volatile uint8_t dcm1 = 0;    /* N20 motor command, 0-255 */
-volatile uint8_t dcm2 = 128;  /* Servo command, 0-255, ~center on boot */
-
-volatile uint16_t adc_buf[2];
-
-uCAN_MSG rx;
-uCAN_MSG tx_heartbeat;
-uCAN_MSG tx_sensor;
-
-volatile bool beat_pls = false;
-volatile uint16_t heartbeater = 0;
-
-volatile uint32_t CAN_failed_counter = 0;
-
-volatile bool CAN_checker = false;
-uint32_t lastSensorBroadcastTick = 0;
-uint32_t last_cmd_tick = 0;              /* time of the last gripper_command_msg */
-uint32_t last_bussoff_check_tick = 0;
-
-TIM_HandleTypeDef htim9;       /* servo, TIM9 CH2 on PA3 */
-static uint8_t n20_dir = 0;    /* current N20 direction, mirrors PA4 */
+static uint32_t last_can_tx_tick = 0;
+static uint32_t last_can_health_tick = 0;
+static uint32_t last_can_recover_tick = 0;
+static bool can_recovered_once = false;
+static volatile bool iwdg_reset_seen = false; // the last reset came from the watchdog (debugger)
+static volatile uint32_t counter = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -161,14 +70,6 @@ static void MX_TIM3_Init(void);
 static void MX_TIM5_Init(void);
 static void MX_TIM1_Init(void);
 /* USER CODE BEGIN PFP */
-static void CAN_Heartbeat(void);
-static void CAN_Send_SensorData(void);
-static void CAN_Send_SensorCheck(void);
-static void Build_SensorFrame(void);
-static uint16_t cast_to_arbid(uint16_t id);
-static void delay_us(uint16_t us);
-static void ApplyGripperCommand(uint8_t motorByte, uint8_t servoByte, uint8_t dir);
-static void Servo_Init(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -213,39 +114,50 @@ int main(void)
   MX_TIM5_Init();
   MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
-  HAL_TIM_Base_Start(&htim1);                 /* free-running us tick for delay_us() */
-
-  HAL_TIM_PWM_Start(&htim5, TIM_CHANNEL_3);   /* PWM_N20  */
-  Servo_Init();                               /* PWM_SERVO on TIM9 CH2 (PA3), 50Hz */
-  HAL_TIM_Encoder_Start(&htim2, TIM_CHANNEL_ALL);
-  HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL);
-
-  /* Boot-time CAN init, with a PC13 (onboard BlackPill LED) blink so a
-   * failure is visible without a debugger attached. */
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
-  HAL_Delay(100);
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
-  HAL_Delay(100);
-
-  /* MCP2515 hardware acceptance filters: only the frames the main loop handles reach
-   * the RX buffers. Gripper command first (it gets RXB0). */
-  {
-    const uint16_t rx_ids[] = { gripper_command_msg, heartbeat_msg, sensor_check_msg };
-    CANSPI_SetRxFilters(rx_ids, sizeof(rx_ids) / sizeof(rx_ids[0]));
-  }
-  CAN_checker = CANSPI_Initialize();
-
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
-  HAL_Delay(100);
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
-  HAL_Delay(100);
-
   HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buf, 2);
   __HAL_DMA_DISABLE_IT(hadc1.DMA_Handle, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
 
-  lastSensorBroadcastTick = HAL_GetTick();
+  HAL_TIM_Base_Start(&htim1); // 1 MHz free-running counter used by delay_us()
+
+  HAL_GPIO_WritePin(DIR1_GPIO_Port, DIR1_Pin, GPIO_PIN_RESET);
+  __HAL_TIM_SET_COMPARE(&htim5, MOTOR_PWM_CH, 0);
+  HAL_TIM_PWM_Start(&htim5, MOTOR_PWM_CH);
+  servo_init(); // no pulse until the first command
+
+  HAL_TIM_Encoder_Start(&htim2, TIM_CHANNEL_ALL);
+  HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL);
+
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
+  HAL_Delay(100);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
+  HAL_Delay(100);
+
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_SET); // PA8 powers / enables the MCP2515 (as on the wheel boards)
+
+  HAL_Delay(1000);
+  CAN_ConfigFilters(); // accept only this node's IDs (kept for re-inits too)
+  CAN_checker = CANSPI_Initialize();
+  can_init_attempts++;
+  HAL_Delay(1000);
+
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
+  HAL_Delay(100);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
+  HAL_Delay(100);
+
+  last_can_health_tick = HAL_GetTick();
+  last_can_tx_tick = HAL_GetTick();
   last_cmd_tick = HAL_GetTick();
-  last_bussoff_check_tick = HAL_GetTick();
+
+  // frames that arrived during the ~2 s of boot delays are stale: drop them, the motor stays 0
+  // until the first command received from here on
+  CAN_FlushRx();
+
+  // watchdog last: the boot delays above (~2 s) would trip it. Fed once per loop pass.
+  iwdg_reset_seen = (RCC->CSR & RCC_CSR_IWDGRSTF) != 0;
+  RCC->CSR |= RCC_CSR_RMVF;
+  iwdg_start();
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -256,68 +168,55 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 
-    /* ---- CAN watchdog: silent bus/supervisor -> fail safe ---- */
-    if (CAN_failed_counter >= CAN_FAILED_THRESHOLD)
-    {
-      __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, 0);
-      __HAL_TIM_SET_COMPARE(&htim9, TIM_CHANNEL_2, 0);
-      HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET);
-      HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET);
-      n20_dir = 0;
-      dcm1 = 0;
-    }
+    iwdg_feed(); // only here: a stuck loop resets the board (motor off after reset)
 
-    /* ---- CAN bus-off recovery / retry of a failed boot-time init ---- */
-    if ((HAL_GetTick() - last_bussoff_check_tick) >= BUSOFF_CHECK_PERIOD_MS)
+    // MCP2515 health: one SPI read every CAN_HEALTH_PERIOD_MS. A reset / wrong mode / bus-off /
+    // dead SPI / un-ACKed TX -> fast re-init (~1-2 ms). The motor keeps its last command: the
+    // CMD_TTL_MS check below still stops it if no new command arrives. While the chip
+    // doesn't answer at all (or the boot-time init failed), retry every CAN_RECOVER_RETRY_MS.
     {
-      last_bussoff_check_tick = HAL_GetTick();
-      if (!CAN_checker || CANSPI_isBussOff())
-      {
-        CAN_checker = CANSPI_Initialize();
+      uint32_t now = HAL_GetTick();
+      uint32_t period = CAN_checker ? CAN_HEALTH_PERIOD_MS : CAN_RECOVER_RETRY_MS;
+      if (now - last_can_health_tick >= period){
+        last_can_health_tick = now;
+        if (!CAN_checker || CANSPI_HealthCheck() != CANSPI_HEALTH_OK){
+          CAN_checker = CANSPI_Recover();
+          can_init_attempts++;
+          if (CAN_checker){
+            last_can_recover_tick = HAL_GetTick();
+            can_recovered_once = true;
+          }
+        }
       }
     }
 
-    /* ---- command TTL: no gripper command for CMD_TTL_MS -> stop the N20 (servo holds) ---- */
-    if ((HAL_GetTick() - last_cmd_tick) >= CMD_TTL_MS)
-    {
-      __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, 0);
-      dcm1 = 0;
+    if (HAL_GetTick() - last_cmd_tick >= CMD_TTL_MS){
+      motor_stop(); // no command -> stop the motor, the servo holds
     }
 
-    /* ---- periodic sensor telemetry (GripperEncoders source) ---- */
-    if ((HAL_GetTick() - lastSensorBroadcastTick) >= SENSOR_BROADCAST_PERIOD_MS)
-    {
-      lastSensorBroadcastTick = HAL_GetTick();
-      CAN_Send_SensorData();
+    if (HAL_GetTick() - last_can_tx_tick >= CAN_TX_PERIOD_MS){
+      last_can_tx_tick += CAN_TX_PERIOD_MS;
+      if (HAL_GetTick() - last_can_tx_tick >= CAN_TX_PERIOD_MS) last_can_tx_tick = HAL_GetTick(); // resync if we fell behind
+      CAN_Send_Msgs();
     }
 
-    /* ---- normal-operation CAN receive dispatch ---- */
-    if (CANSPI_Receive(&rx))
-    {
-      CAN_failed_counter = 0;
-
-      if (cast_to_arbid(rx.frame.id) == gripper_command_msg)
-      {
-        last_cmd_tick = HAL_GetTick();
-        ApplyGripperCommand(rx.frame.data0, rx.frame.data1,
-                            (rx.frame.dlc >= 3 && rx.frame.data2) ? 1 : 0);
-      }
-      else if (cast_to_arbid(rx.frame.id) == heartbeat_msg)
-      {
-        /* Echo a heartbeat derived from the supervisor's ping. */
-        heartbeater = rx.frame.data0 + rx.frame.data1;
-        beat_pls = true;
-        CAN_Heartbeat();
-      }
-      else if (cast_to_arbid(rx.frame.id) == sensor_check_msg)
-      {
-        CAN_Send_SensorCheck();
-      }
+    if (counter >= 1000){
+      HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
+      counter = 0;
     }
 
-    CANSPI_TxService();  /* heartbeat / sensor-check replies -> TXB2 */
+    // SPI_debug: high = MCP2515 passed its last health check (refreshed every CAN_HEALTH_PERIOD_MS);
+    // dark while it is down, and for CAN_LED_RECOVER_OFF_MS after each recovery (a visible blink)
+    {
+      bool led_on = CAN_checker &&
+          (!can_recovered_once || HAL_GetTick() - last_can_recover_tick >= CAN_LED_RECOVER_OFF_MS);
+      HAL_GPIO_WritePin(SPI_debug_GPIO_Port, SPI_debug_Pin, led_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    }
 
-    CAN_failed_counter++;
+    CAN_ProcessRx();
+    CANSPI_TxService(); // heartbeat replies -> TXB2
+
+    counter++;
     delay_us(100);
   }
   /* USER CODE END 3 */
@@ -453,7 +352,7 @@ static void MX_SPI2_Init(void)
   hspi2.Init.CLKPolarity = SPI_POLARITY_LOW;
   hspi2.Init.CLKPhase = SPI_PHASE_1EDGE;
   hspi2.Init.NSS = SPI_NSS_SOFT;
-  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_4;
+  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_16;
   hspi2.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi2.Init.TIMode = SPI_TIMODE_DISABLE;
   hspi2.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
@@ -757,151 +656,6 @@ static void MX_GPIO_Init(void)
 
 /* USER CODE BEGIN 4 */
 
-/**
-  * @brief  Sets up the servo output: TIM9 CH2 on PA3 (AF3), 50Hz, 1us/tick.
-  *         Runs after MX_TIM5_Init(), so it takes PA3 over from TIM5 CH4.
-  *         Pulse starts at 0 (no signal) until the first command.
-  */
-static void Servo_Init(void)
-{
-  TIM_OC_InitTypeDef sConfigOC = {0};
-  GPIO_InitTypeDef GPIO_InitStruct = {0};
-
-  __HAL_RCC_TIM9_CLK_ENABLE();
-  __HAL_RCC_GPIOA_CLK_ENABLE();
-
-  htim9.Instance = TIM9;
-  htim9.Init.Prescaler = 71;
-  htim9.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim9.Init.Period = SERVO_PERIOD_TICKS - 1U;
-  htim9.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim9.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  if (HAL_TIM_PWM_Init(&htim9) != HAL_OK)
-  {
-    Error_Handler();
-  }
-
-  sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 0;
-  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
-  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-  if (HAL_TIM_PWM_ConfigChannel(&htim9, &sConfigOC, TIM_CHANNEL_2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-
-  GPIO_InitStruct.Pin = GPIO_PIN_3;
-  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  GPIO_InitStruct.Alternate = GPIO_AF3_TIM9;
-  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
-
-  if (HAL_TIM_PWM_Start(&htim9, TIM_CHANNEL_2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-}
-
-/**
-  * @brief  Applies an inbound gripper_command_msg. motorByte/servoByte are
-  *         raw 0-255 CAN payload bytes (gripperrr.py's dcm1/dcm2): the N20
-  *         byte is scaled to 0..ARR on TIM5 CH3, the servo byte to a
-  *         SERVO_MIN_US..SERVO_MAX_US pulse on TIM9 CH2. dir is the N20
-  *         direction (0 forward, 1 reverse); on a change the PWM is zeroed
-  *         first so the motor never reverses under duty.
-  */
-static void ApplyGripperCommand(uint8_t motorByte, uint8_t servoByte, uint8_t dir)
-{
-  dcm1 = motorByte;
-  dcm2 = servoByte;
-
-  if (dir != n20_dir)
-  {
-    __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, 0);
-    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, dir ? GPIO_PIN_SET : GPIO_PIN_RESET);
-    n20_dir = dir;
-  }
-
-  uint32_t n20Compare = ((uint32_t)dcm1 * (PWM_PERIOD_TICKS - 1)) / 255U;
-  __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, n20Compare);
-
-  uint32_t servoUs = SERVO_MIN_US + ((uint32_t)dcm2 * (SERVO_MAX_US - SERVO_MIN_US)) / 255U;
-  __HAL_TIM_SET_COMPARE(&htim9, TIM_CHANNEL_2, servoUs);
-}
-
-/**
-  * @brief  Broadcasts current encoder/current-sense readings as a
-  *         sensor_data_msg CAN frame (GripperEncoders source).
-  */
-static void CAN_Send_SensorData(void)
-{
-  Build_SensorFrame();
-  CANSPI_TransmitMailbox(CANSPI_TXB0, &tx_sensor);  /* periodic: always TXB0 */
-}
-
-/**
-  * @brief  Fills tx_sensor with the current encoder/current-sense readings.
-  */
-static void Build_SensorFrame(void)
-{
-  uint32_t quad1 = __HAL_TIM_GET_COUNTER(&htim2);
-  uint32_t quad2 = __HAL_TIM_GET_COUNTER(&htim3);
-
-  tx_sensor.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
-  tx_sensor.frame.id = sensor_data_msg;
-  tx_sensor.frame.dlc = 5;
-  tx_sensor.frame.data0 = (uint8_t)(quad1 & 0xFFU);
-  tx_sensor.frame.data1 = (uint8_t)(quad2 & 0xFFU);
-  tx_sensor.frame.data2 = (uint8_t)(adc_buf[0] & 0xFFU);
-  tx_sensor.frame.data3 = (uint8_t)(adc_buf[1] & 0xFFU);
-  tx_sensor.frame.data4 = 0;                 /* up_check - no status bits defined */
-}
-
-/**
-  * @brief  Replies to a sensor_check_msg by reporting current sensor values.
-  */
-static void CAN_Send_SensorCheck(void)
-{
-  Build_SensorFrame();
-  CANSPI_Transmit(&tx_sensor);  /* event reply: queued for TXB2 */
-}
-
-/**
-  * @brief  Sends the current heartbeat frame if one is pending.
-  */
-static void CAN_Heartbeat(void)
-{
-  if (beat_pls)
-  {
-    tx_heartbeat.frame.idType = dSTANDARD_CAN_MSG_ID_2_0B;
-    tx_heartbeat.frame.id = heartbeated_msg;
-    tx_heartbeat.frame.dlc = 2;
-    tx_heartbeat.frame.data0 = heartbeater & 0xFF;         /* LSB */
-    tx_heartbeat.frame.data1 = (heartbeater >> 8) & 0xFF;  /* MSB */
-    beat_pls = false;
-    CANSPI_Transmit(&tx_heartbeat);
-  }
-}
-
-/**
-  * @brief  Masks a composed id down to the 11-bit standard CAN ID range.
-  */
-static uint16_t cast_to_arbid(uint16_t id)
-{
-  return (id & 0x7FFU);
-}
-
-/**
-  * @brief  Busy-wait microsecond delay using TIM1 as a free-running
-  *         1us-tick counter.
-  */
-static void delay_us(uint16_t us)
-{
-  __HAL_TIM_SET_COUNTER(&htim1, 0);
-  while (__HAL_TIM_GET_COUNTER(&htim1) < us) {}
-}
-
 /* USER CODE END 4 */
 
 /**
@@ -912,6 +666,8 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
+  motors_hard_off();                           /* motor off */
+  GPIOA->BSRR = (uint32_t)GPIO_PIN_4 << 16U;   /* DIR low */
   __disable_irq();
   while (1)
   {

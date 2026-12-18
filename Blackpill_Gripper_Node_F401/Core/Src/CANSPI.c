@@ -23,6 +23,8 @@
 #include "CANSPI.h"
 #include "MCP2515.h"
 
+extern SPI_HandleTypeDef hspi2;
+
 /** Local Function Prototypes */
 static uint32_t convertReg2ExtendedCANid(uint8_t tempRXBn_EIDH, uint8_t tempRXBn_EIDL, uint8_t tempRXBn_SIDH, uint8_t tempRXBn_SIDL);
 static uint32_t convertReg2StandardCANid(uint8_t tempRXBn_SIDH, uint8_t tempRXBn_SIDL) ;
@@ -42,12 +44,12 @@ volatile uint32_t canspi_rx_corrupt_count = 0;
 static uint16_t rx_filter_ids[CANSPI_MAX_RX_FILTERS];
 static uint8_t  rx_filter_count = 0;
 
-/* TXB2 event queue (see CANSPI_Transmit / CANSPI_TxService) */
+/* event queue, drained into TXB2 (see CANSPI_Transmit / CANSPI_TxService) */
 #define TX_EVENT_QUEUE_LEN 4u
 static uCAN_MSG txEventQueue[TX_EVENT_QUEUE_LEN];
 static uint8_t  txEventHead = 0, txEventCount = 0;
-static bool     txb2Busy = false;      /* an event frame was loaded into TXB2 */
-static uint32_t txb2LoadTick = 0;
+static bool     txbBusy[3] = { false, false, false }; /* [1], [2]: an event frame was loaded there */
+static uint32_t txbLoadTick[3] = { 0, 0, 0 };
 
 static void encodeStdFilter(uint16_t id, uint8_t reg[4]);
 static bool writeAndVerify(uint8_t startAddress, uint8_t reg[4]);
@@ -109,8 +111,128 @@ bool CANSPI_SetRxFilters(const uint16_t *ids, uint8_t count)
   return true;
 }
 
-/* Initialize CAN */
+static bool canspi_init(bool full_selftest);
+static uint8_t txbStuckCount[2] = { 0, 0 };  /* consecutive sensor sends that found TXB0 / TXB1 still pending */
+
+/* Initialize CAN (boot): full 64-pattern SPI self-test */
 bool CANSPI_Initialize(void)
+{
+  return canspi_init(true);
+}
+
+/* ---- Health check and fast recovery -------------------------------------------
+ * The MCP2515 has no reset or under-voltage flag: after a supply dip / RESET-pin glitch it just
+ * comes back with every register at its default (configuration mode, CNF1-3 = 0, filters 0,
+ * EFLG 0) and silently stops transmitting, receiving and ACKing. A garbled SPI write can also
+ * put it in listen-only / loopback / sleep. Neither shows in EFLG, so bus-off alone can't see it.
+ * CANSPI_HealthCheck() reads CNF3, CNF2, CNF1, CANINTE, CANINTF, EFLG, CANSTAT in ONE SPI
+ * transaction (0x28..0x2E; CANSTAT is mirrored at every 0xXE address) and checks:
+ *   CNF1-3 = configured bit timing (CNF2 0x91 is the sentinel: 0x00 after a reset or with MISO
+ *   stuck low, 0xFF with MISO stuck high), OPMOD = normal, EFLG.TXBO = 0,
+ *   and TXB0 not left un-ACKed for CANSPI_TX_STUCK_LIMIT sends in a row. */
+#define HEALTH_READ_LEN 7u
+volatile uint32_t canspi_health_fail[CANSPI_HEALTH_REASONS] = { 0 }; /* confirmed failures per reason */
+volatile uint32_t canspi_health_glitches = 0;  /* a bad read that read back fine at once (SPI noise) */
+volatile uint8_t  canspi_health_first[CANSPI_HEALTH_SNAP_LEN] = { 0 }; /* first confirmed failure */
+volatile uint8_t  canspi_health_last[CANSPI_HEALTH_SNAP_LEN] = { 0 };  /* latest confirmed failure */
+volatile uint8_t  canspi_health_last_reason = CANSPI_HEALTH_OK;
+volatile uint32_t canspi_recover_count = 0;    /* successful runtime re-inits */
+volatile uint32_t canspi_recover_fail = 0;     /* CANSPI_Recover() calls that gave up */
+static bool healthFirstSaved = false;
+static uint32_t spiErrorsAtLastRecover = 0;
+
+static uint8_t healthClassify(const uint8_t r[HEALTH_READ_LEN])
+{
+  bool all00 = true, allFF = true;
+  for (uint8_t i = 0; i < HEALTH_READ_LEN; i++)
+  {
+    if (r[i] != 0x00) all00 = false;
+    if (r[i] != 0xFF) allFF = false;
+  }
+  if (all00 || allFF)                        /* after a real reset CANSTAT is 0x80, so this is no reset */
+    return CANSPI_HEALTH_SPI_DEAD;
+  if ((r[0] & 0xC7) != CAN_CNF3)             /* CNF3 bits 5:3 are unimplemented */
+    return CANSPI_HEALTH_CONFIG_LOST;
+  if (r[1] != CAN_CNF2 || r[2] != CAN_CNF1)
+    return CANSPI_HEALTH_CONFIG_LOST;
+  if ((r[6] & MCP2515_MODE_MASK) != MCP2515_MODE_NORMAL)
+    return CANSPI_HEALTH_MODE;
+  if (r[5] & 0x20)                           /* EFLG.TXBO */
+    return CANSPI_HEALTH_BUSOFF;
+  return CANSPI_HEALTH_OK;
+}
+
+static void healthRecord(uint8_t reason, const uint8_t r[HEALTH_READ_LEN])
+{
+  uint8_t snap[CANSPI_HEALTH_SNAP_LEN];
+  for (uint8_t i = 0; i < HEALTH_READ_LEN; i++)
+    snap[i] = r[i];
+  snap[7] = MCP2515_ReadByte(MCP2515_TEC);
+  snap[8] = MCP2515_ReadByte(MCP2515_REC);
+  for (uint8_t i = 0; i < CANSPI_HEALTH_SNAP_LEN; i++)
+  {
+    canspi_health_last[i] = snap[i];
+    if (!healthFirstSaved)
+      canspi_health_first[i] = snap[i];
+  }
+  healthFirstSaved = true;
+  canspi_health_last_reason = reason;
+  if (reason < CANSPI_HEALTH_REASONS)
+    canspi_health_fail[reason]++;
+}
+
+uint8_t CANSPI_HealthCheck(void)
+{
+  uint8_t r[HEALTH_READ_LEN];
+  uint8_t reason;
+
+  MCP2515_ReadSequence(MCP2515_CNF3, r, HEALTH_READ_LEN);
+  reason = healthClassify(r);
+  if (reason != CANSPI_HEALTH_OK)
+  {
+    /* one immediate re-read: a single noisy SPI read must not cost a re-init */
+    MCP2515_ReadSequence(MCP2515_CNF3, r, HEALTH_READ_LEN);
+    reason = healthClassify(r);
+    if (reason == CANSPI_HEALTH_OK)
+      canspi_health_glitches++;
+  }
+
+  /* registers fine but our periodic frame is never ACKed (oscillator / transceiver trouble) */
+  if (reason == CANSPI_HEALTH_OK &&
+      (txbStuckCount[0] >= CANSPI_TX_STUCK_LIMIT || txbStuckCount[1] >= CANSPI_TX_STUCK_LIMIT))
+    reason = CANSPI_HEALTH_TX_STUCK;
+
+  if (reason != CANSPI_HEALTH_OK)
+    healthRecord(reason, r);
+  return reason;
+}
+
+/* Fast runtime re-init (~1-2 ms when the chip answers): RESET, 2-pattern SPI check, masks,
+ * filters, bit timing, normal mode. Up to CANSPI_RECOVER_TRIES attempts right away; the STM32
+ * SPI peripheral is re-initialised first if HAL SPI errors were counted since the last recovery.
+ * It does not touch the motors or the RX path: the RESET empties the RX buffers anyway. */
+bool CANSPI_Recover(void)
+{
+  for (uint8_t attempt = 0; attempt < CANSPI_RECOVER_TRIES; attempt++)
+  {
+    if (mcp2515_spi_hal_errors != spiErrorsAtLastRecover || HAL_SPI_GetState(&hspi2) != HAL_SPI_STATE_READY)
+    {
+      MCP2515_SpiReinit();
+      spiErrorsAtLastRecover = mcp2515_spi_hal_errors;
+    }
+    if (canspi_init(false))
+    {
+      canspi_recover_count++;
+      return true;
+    }
+    if (mcp2515_init_stage == MCP2515_INIT_FAIL_NO_CONFIG_MODE)
+      break; /* chip not answering at all: don't burn more 10 ms mode timeouts now, retry later */
+  }
+  canspi_recover_fail++;
+  return false;
+}
+
+static bool canspi_init(bool full_selftest)
 {
   /* filter register addresses in RXF0..RXF5 order (RXF0-1 -> RXB0, RXF2-5 -> RXB1) */
   static const uint8_t filterAddr[CANSPI_MAX_RX_FILTERS] = {
@@ -123,10 +245,13 @@ bool CANSPI_Initialize(void)
   /* the reset below empties the chip's TX buffers, so forget queued/pending event frames */
   txEventHead = 0;
   txEventCount = 0;
-  txb2Busy = false;
+  txbBusy[1] = false;
+  txbBusy[2] = false;
+  txbStuckCount[0] = 0;
+  txbStuckCount[1] = 0;
 
   /* Intialize MCP2515, check SPI */
-  if(!MCP2515_Initialize())
+  if(!MCP2515_Initialize(full_selftest))
   {
     return false;
   }
@@ -184,11 +309,11 @@ bool CANSPI_Initialize(void)
   MCP2515_WriteByte(MCP2515_RXB0CTRL, 0x04);
   MCP2515_WriteByte(MCP2515_RXB1CTRL, 0x00);
 
-  /* TX priority inside the chip (TXP<1:0>, 3 = highest): events in TXB2 go first,
-   * then periodic frame A (TXB0), then B (TXB1). Between nodes the CAN ID decides. */
+  /* TX priority inside the chip (TXP<1:0>, 3 = highest): event frames (TXB2) go before the two
+   * periodic frames (TXB0, TXB1). Between nodes the CAN ID decides. */
   MCP2515_WriteByte(MCP2515_TXB2CTRL, 0x03);
+  MCP2515_WriteByte(MCP2515_TXB1CTRL, 0x02);
   MCP2515_WriteByte(MCP2515_TXB0CTRL, 0x02);
-  MCP2515_WriteByte(MCP2515_TXB1CTRL, 0x01);
 
   /* 500 kbit/s, values depend on the crystal (see CAN_CNFx above) */
   MCP2515_WriteByte(MCP2515_CNF1, CAN_CNF1);
@@ -216,18 +341,18 @@ bool CANSPI_Initialize(void)
 }
 
 /* ---- Transmit ----------------------------------------------------------------
- * Fixed buffer use, so frame order and latency don't depend on which buffer is free:
- *   TXB0, TXB1 : mailboxes for periodic frames (CANSPI_TransmitMailbox). A frame still
- *                pending (e.g. nobody ACKs) is aborted and replaced by the newer one.
- *   TXB2       : event frames (heartbeat replies, sensor checks, limit switches),
- *                fed in order from a small queue (CANSPI_Transmit + CANSPI_TxService).
- * TX priority inside the MCP2515 (TXP, set in CANSPI_Initialize): TXB2 > TXB0 > TXB1. */
+ *   TXB0, TXB1 : reserved mailboxes for the two periodic frames (CANSPI_TransmitMailbox), one per
+ *                motor. A frame still pending (e.g. nobody ACKs) is aborted and replaced by the
+ *                newer one.
+ *   TXB2       : event frames (heartbeat replies, sensor checks) from a small queue
+ *                (CANSPI_Transmit + CANSPI_TxService).
+ * TX priority inside the MCP2515 (TXP, set in CANSPI_Initialize): TXB2 > TXB0 = TXB1. */
 
 #define TXBCTRL_TXREQ           0x08
 #define TX_ABORT_WAIT_MS        2u    /* a frame already on the wire finishes in < 0.3 ms at 500 kbit/s */
 #define TX_EVENT_TIMEOUT_MS     100u  /* an event frame pending this long (no ACK) is dropped */
 
-volatile uint32_t canspi_tx_replaced = 0;     /* stale periodic frames replaced in TXB0/TXB1 */
+volatile uint32_t canspi_tx_replaced = 0;     /* stale periodic frames replaced in TXB0 */
 volatile uint32_t canspi_tx_event_drops = 0;  /* event frames lost: queue full or never ACKed */
 
 static const uint8_t txbCtrlAddr[3] = { MCP2515_TXB0CTRL, MCP2515_TXB1CTRL, MCP2515_TXB2CTRL };
@@ -268,24 +393,30 @@ static void txbLoad(uint8_t txb, uCAN_MSG *msg)
   MCP2515_RequestToSend(txbRtsCmd[txb]);
 }
 
-/* Periodic frame through its own buffer (CANSPI_TXB0 / CANSPI_TXB1). Returns 1 if loaded. */
+/* Periodic frame through the reserved mailbox (CANSPI_TXB0 only). Returns 1 if loaded. */
 uint8_t CANSPI_TransmitMailbox(uint8_t txb, uCAN_MSG *tempCanMsg)
 {
-  if (txb > CANSPI_TXB1)
+  if (txb != CANSPI_TXB0 && txb != CANSPI_TXB1)
     return 0;
 
   if (txbPending(txb))
   {
     canspi_tx_replaced++;
+    if (txbStuckCount[txb] < 0xFF)
+      txbStuckCount[txb]++;  /* previous frame never ACKed: counted for CANSPI_HealthCheck() */
     if (!txbAbort(txb))
       return 0;
+  }
+  else
+  {
+    txbStuckCount[txb] = 0;
   }
 
   txbLoad(txb, tempCanMsg);
   return 1;
 }
 
-/* Event frame: queued and sent through TXB2 in order. Returns 0 if the queue is full. */
+/* Event frame: queued and sent through TXB2. Returns 0 if the queue is full. */
 uint8_t CANSPI_Transmit(uCAN_MSG *tempCanMsg)
 {
   if (txEventCount >= TX_EVENT_QUEUE_LEN)
@@ -301,31 +432,35 @@ uint8_t CANSPI_Transmit(uCAN_MSG *tempCanMsg)
   return 1;
 }
 
-/* Call every main-loop pass: moves the next queued event frame into TXB2 once it is free. */
+/* Call every main-loop pass: frees TXB2 once its frame is sent (or dropped after
+ * TX_EVENT_TIMEOUT_MS without an ACK) and loads the next queued event frame into it. */
 void CANSPI_TxService(void)
 {
-  if (txb2Busy)
+  for (uint8_t txb = 2; txb <= 2; txb++)
   {
-    if (txbPending(2))
+    if (txbBusy[txb])
     {
-      if (HAL_GetTick() - txb2LoadTick < TX_EVENT_TIMEOUT_MS)
-        return;
-      /* never ACKed: drop it so the queue keeps moving */
-      if (!txbAbort(2))
-        return;
-      canspi_tx_event_drops++;
+      if (txbPending(txb))
+      {
+        if (HAL_GetTick() - txbLoadTick[txb] < TX_EVENT_TIMEOUT_MS)
+          continue;
+        /* never ACKed: drop it so the queue keeps moving */
+        if (!txbAbort(txb))
+          continue;
+        canspi_tx_event_drops++;
+      }
+      txbBusy[txb] = false;
     }
-    txb2Busy = false;
+
+    if (txEventCount == 0)
+      continue;
+
+    txbLoad(txb, &txEventQueue[txEventHead]);
+    txbBusy[txb] = true;
+    txbLoadTick[txb] = HAL_GetTick();
+    txEventHead = (txEventHead + 1) % TX_EVENT_QUEUE_LEN;
+    txEventCount--;
   }
-
-  if (txEventCount == 0)
-    return;
-
-  txbLoad(2, &txEventQueue[txEventHead]);
-  txb2Busy = true;
-  txb2LoadTick = HAL_GetTick();
-  txEventHead = (txEventHead + 1) % TX_EVENT_QUEUE_LEN;
-  txEventCount--;
 }
 
 /* Receive CAN message */

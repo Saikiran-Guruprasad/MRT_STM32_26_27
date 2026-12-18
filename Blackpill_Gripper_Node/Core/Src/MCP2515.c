@@ -30,7 +30,8 @@ extern SPI_HandleTypeDef        hspi2;
 #define MCP2515_CS_LOW()    HAL_GPIO_WritePin(CAN_CS_GPIO_Port, CAN_CS_Pin, GPIO_PIN_RESET)
 
 #define MODE_CHANGE_TIMEOUT_MS  10u   /* a mode change waits for the current bus frame to finish */
-#define SELFTEST_ITERATIONS     64u
+#define SELFTEST_ITERATIONS     64u   /* boot */
+#define SELFTEST_ITERATIONS_FAST 2u   /* runtime recovery: 0x5A / 0xA5-style patterns, keeps it ~1 ms */
 
 /* diagnostics, readable from the debugger / printed by the sniffer */
 volatile uint32_t mcp2515_spi_hal_errors = 0;      /* HAL_SPI_* calls that did not return HAL_OK */
@@ -46,8 +47,10 @@ static bool MCP2515_WaitMode(uint8_t mode);
 
 /* initialize MCP2515: reset the chip and prove that SPI really works.
  * Leaves the MCP2515 in configuration mode on success. */
-bool MCP2515_Initialize(void)
+bool MCP2515_Initialize(bool full_selftest)
 {
+  uint32_t iterations = full_selftest ? SELFTEST_ITERATIONS : SELFTEST_ITERATIONS_FAST;
+
   MCP2515_CS_HIGH();
   mcp2515_selftest_mismatches = 0;
 
@@ -55,9 +58,10 @@ bool MCP2515_Initialize(void)
   if (HAL_SPI_GetState(SPI_CAN) != HAL_SPI_STATE_READY)
     return false;
 
-  /* software reset: all registers to default, chip enters configuration mode */
+  /* software reset: all registers to default, chip enters configuration mode.
+   * No fixed delay: the oscillator start-up after RESET is 128 OSC cycles (16 us at 8 MHz) and
+   * MCP2515_WaitMode() keeps polling CANSTAT (up to MODE_CHANGE_TIMEOUT_MS) until it reads config. */
   MCP2515_Reset();
-  HAL_Delay(5);
 
   mcp2515_init_stage = MCP2515_INIT_FAIL_NO_CONFIG_MODE;
   if (!MCP2515_WaitMode(MCP2515_MODE_CONFIG))
@@ -66,7 +70,7 @@ bool MCP2515_Initialize(void)
   /* write/read-back test. CNF1 is only writable in configuration mode and is
    * overwritten by CANSPI_Initialize() afterwards, so it is safe to scribble on.
    * A floating/5V-level-problem MISO or a bad SCK/MOSI line shows up here. */
-  for (uint32_t i = 0; i < SELFTEST_ITERATIONS; i++) {
+  for (uint32_t i = 0; i < iterations; i++) {
     uint8_t pattern = (uint8_t)((i & 1u) ? (0xA5u ^ (uint8_t)(i * 37u)) : (0x5Au ^ (uint8_t)(i * 73u)));
     MCP2515_WriteByte(MCP2515_CNF1, pattern);
     if (MCP2515_ReadByte(MCP2515_CNF1) != pattern)
@@ -88,7 +92,7 @@ static bool MCP2515_WaitMode(uint8_t mode)
   uint32_t start = HAL_GetTick();
 
   do {
-    if ((MCP2515_ReadByte(MCP2515_CANSTAT) & 0xE0) == mode)
+    if ((MCP2515_ReadByte(MCP2515_CANSTAT) & MCP2515_MODE_MASK) == mode)
       return true;
   } while (HAL_GetTick() - start < MODE_CHANGE_TIMEOUT_MS);
 
@@ -99,7 +103,7 @@ static bool MCP2515_WaitMode(uint8_t mode)
 bool MCP2515_SetConfigMode(void)
 {
   /* configure CANCTRL Register */
-  MCP2515_WriteByte(MCP2515_CANCTRL, MCP2515_MODE_CONFIG);
+  MCP2515_WriteByte(MCP2515_CANCTRL, MCP2515_MODE_CONFIG | MCP2515_CANCTRL_EXTRA);
 
   return MCP2515_WaitMode(MCP2515_MODE_CONFIG);
 }
@@ -108,7 +112,7 @@ bool MCP2515_SetConfigMode(void)
 bool MCP2515_SetNormalMode(void)
 {
   /* configure CANCTRL Register */
-  MCP2515_WriteByte(MCP2515_CANCTRL, MCP2515_MODE_NORMAL);
+  MCP2515_WriteByte(MCP2515_CANCTRL, MCP2515_MODE_NORMAL | MCP2515_CANCTRL_EXTRA);
 
   return MCP2515_WaitMode(MCP2515_MODE_NORMAL);
 }
@@ -146,6 +150,28 @@ uint8_t MCP2515_ReadByte (uint8_t address)
   MCP2515_CS_HIGH();
 
   return retVal;
+}
+
+/* read consecutive registers (one READ, the address auto-increments) */
+void MCP2515_ReadSequence(uint8_t address, uint8_t *data, uint8_t length)
+{
+  MCP2515_CS_LOW();
+
+  SPI_Tx(MCP2515_READ);
+  SPI_Tx(address);
+  SPI_RxBuffer(data, length);
+
+  MCP2515_CS_HIGH();
+}
+
+/* STM32 SPI peripheral back to a clean state after HAL errors (MspDeInit/MspInit redo the pins).
+ * CS is a plain GPIO and stays high. */
+void MCP2515_SpiReinit(void)
+{
+  MCP2515_CS_HIGH();
+  HAL_SPI_DeInit(SPI_CAN);
+  if (HAL_SPI_Init(SPI_CAN) != HAL_OK)
+    mcp2515_spi_hal_errors++;
 }
 
 /* read buffer */

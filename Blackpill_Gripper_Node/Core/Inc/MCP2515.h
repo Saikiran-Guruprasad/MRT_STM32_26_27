@@ -114,6 +114,14 @@
 #define MCP2515_MODE_NORMAL     0x00
 #define MCP2515_MODE_SLEEP      0x20
 #define MCP2515_MODE_CONFIG     0x80
+#define MCP2515_MODE_MASK       0xE0    /* CANSTAT.OPMOD / CANCTRL.REQOP bits */
+
+/* Test option: 1 = CLKOUT pin outputs the oscillator (CANCTRL.CLKEN, /1) so the 8 MHz
+ * clock can be scoped while the drive motor runs (hardware test H7). 0 for normal use. */
+#ifndef MCP2515_CLKOUT_TEST
+#define MCP2515_CLKOUT_TEST     0
+#endif
+#define MCP2515_CANCTRL_EXTRA   (MCP2515_CLKOUT_TEST ? 0x04 : 0x00)
 
 #define MCP2515_TXB0D0          0x36    /* TX buffer 0 data byte 0 (free scratch register when TXB0 is unused) */
 
@@ -253,7 +261,13 @@ extern volatile uint32_t mcp2515_selftest_mismatches;
 extern volatile uint8_t  mcp2515_init_stage;
 
 /* Functions */
-bool MCP2515_Initialize(void);
+/* full_selftest: true = 64-pattern SPI write/read-back test (boot); false = 2 patterns (fast
+ * runtime recovery, see CANSPI_Recover) */
+bool MCP2515_Initialize(bool full_selftest);
+/* read len consecutive registers from address in one CS window (READ instruction auto-increments) */
+void MCP2515_ReadSequence(uint8_t address, uint8_t *data, uint8_t length);
+/* de-init and re-init the STM32 SPI peripheral (after HAL SPI errors) */
+void MCP2515_SpiReinit(void);
 bool MCP2515_SetConfigMode(void);
 bool MCP2515_SetNormalMode(void);
 bool MCP2515_SetSleepMode(void);
