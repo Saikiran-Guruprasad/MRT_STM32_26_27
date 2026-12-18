@@ -55,27 +55,24 @@ void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim);
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
-// Zero both motor PWMs (TIM5 CH3 and CH4, whichever motor each drives) by direct register writes: safe from
-// Error_Handler and the fault handlers, where HAL state can't be trusted. TIM5 is hardware PWM
-// and would otherwise keep the last duty running while the CPU spins.
+// stop both motors directly
 static inline void motors_hard_off(void){
   TIM5->CCR3 = 0;
   TIM5->CCR4 = 0;
 }
 
-// Independent watchdog, register level (the HAL IWDG driver is not in this project).
-// LSI ~32 kHz / 64 = 500 Hz, reload 249 -> ~0.5 s (0.34..0.94 s over the LSI spread).
-// Frozen while the core is halted by the debugger. Start only after the boot delays.
+// start the watchdog (~0.5 s)
 static inline void iwdg_start(void){
-  DBGMCU->APB1FZ |= DBGMCU_APB1_FZ_DBG_IWDG_STOP;
-  IWDG->KR = 0xCCCC;          // start (LSI turns on by hardware)
-  IWDG->KR = 0x5555;          // unlock PR/RLR
-  IWDG->PR = 4;               // /64
+  DBGMCU->APB1FZ |= DBGMCU_APB1_FZ_DBG_IWDG_STOP;   // pause while debugging
+  IWDG->KR = 0xCCCC;
+  IWDG->KR = 0x5555;
+  IWDG->PR = 4;
   IWDG->RLR = 249;
-  while (IWDG->SR) {}         // wait for PR/RLR to be taken
-  IWDG->KR = 0xAAAA;          // reload
+  while (IWDG->SR) {}
+  IWDG->KR = 0xAAAA;
 }
 
+// reset the watchdog timer
 static inline void iwdg_feed(void){
   IWDG->KR = 0xAAAA;
 }

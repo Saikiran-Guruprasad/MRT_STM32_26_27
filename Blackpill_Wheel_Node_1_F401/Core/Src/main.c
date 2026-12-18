@@ -1,9 +1,9 @@
 /* USER CODE BEGIN Header */
 /**
-  **************************
+  ******************************************************************************
   * @file           : main.c
   * @brief          : Main program body
-  **************************
+  ******************************************************************************
   * @attention
   *
   * Copyright (c) 2026 STMicroelectronics.
@@ -13,7 +13,7 @@
   * in the root directory of this software component.
   * If no LICENSE file comes with this software, it is provided AS-IS.
   *
-  **************************
+  ******************************************************************************
   */
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
@@ -31,6 +31,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -57,10 +58,9 @@ UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
 static uint32_t last_sensors_tick = 0;
-static uint32_t last_can_health_tick = 0;  // last MCP2515 health check / recovery attempt
-static uint32_t last_can_recover_tick = 0; // last successful runtime recovery (SPI_debug LED blink)
+static uint32_t last_can_health_tick = 0;
+static uint32_t last_can_recover_tick = 0;
 static bool can_recovered_once = false;
-volatile bool iwdg_reset_seen = false; // last reset came from the watchdog (Live Expressions)
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -76,6 +76,7 @@ static void MX_TIM3_Init(void);
 static void MX_TIM5_Init(void);
 static void MX_TIM1_Init(void);
 /* USER CODE BEGIN PFP */
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -122,154 +123,110 @@ int main(void)
   MX_TIM5_Init();
   MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
+  // current sensors
   HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buf, 2);
   __HAL_DMA_DISABLE_IT(hadc1.DMA_Handle, DMA_IT_TC | DMA_IT_HT | DMA_IT_TE);
 
-  // IMU_RST is low after MX_GPIO_Init: release it (harmless while unwired). The BNO055 itself is
-  // configured later by bno_init(), once it has had its ~650 ms boot time.
+  // release IMU reset
   HAL_GPIO_WritePin(IMU_RST_GPIO_Port, IMU_RST_Pin, GPIO_PIN_SET);
-  if (__HAL_I2C_GET_FLAG(&hi2c1, I2C_FLAG_BUSY)) i2c_bus_recover(); // a slave still holding SDA from before the reset
 
+  // timer for delay_us
   HAL_TIM_Base_Start(&htim1);
 
-  // DIR low and both compares 0 before the PWM outputs start
-  HAL_GPIO_WritePin(GPIOA,GPIO_PIN_4,0);
-  HAL_GPIO_WritePin(GPIOA,GPIO_PIN_5,0);
+  // motors start at 0
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, 0);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, 0);
   __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_3, 0);
   __HAL_TIM_SET_COMPARE(&htim5, TIM_CHANNEL_4, 0);
-
   HAL_TIM_PWM_Start(&htim5, TIM_CHANNEL_3);
   HAL_TIM_PWM_Start(&htim5, TIM_CHANNEL_4);
 
+  // encoders
   HAL_TIM_Encoder_Start(&htim2, TIM_CHANNEL_ALL);
   HAL_TIM_Encoder_Start(&htim3, TIM_CHANNEL_ALL);
 
-  HAL_GPIO_WritePin(GPIOC,GPIO_PIN_13,0);
+  // blink, then power the CAN chip
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
   HAL_Delay(100);
-  HAL_GPIO_WritePin(GPIOC,GPIO_PIN_13,1);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
   HAL_Delay(100);
 
-  HAL_GPIO_WritePin(GPIOA,GPIO_PIN_8,GPIO_PIN_SET); //added thing along with gpio8
-
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_SET);
   HAL_Delay(1000);
-  CAN_ConfigFilters(); // accept only this node's IDs (kept for bus-off re-inits too)
+
+  // CAN
+  CAN_ConfigFilters();
   CAN_checker = CANSPI_Initialize();
-  can_init_attempts++;
   HAL_Delay(1000);
 
-  HAL_GPIO_WritePin(GPIOC,GPIO_PIN_13,0);
+  // second blink: boot finished
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
   HAL_Delay(100);
-  HAL_GPIO_WritePin(GPIOC,GPIO_PIN_13,1);
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);
   HAL_Delay(100);
-
-  // ~2.4 s since reset by now, well past the BNO055 boot time; keep retrying for up to 1 s more
-  imu_boot_init(1000);
-  uart_dbg_boot(CAN_checker);
-
-//  // boot self-test: dir 1, PWM 150 for 2 s, stopped by the right limit switch like any command
-//  limit_poll();
-//  motor_set(TIM_CHANNEL_3, 0, 150);
-////  motor_set(TIM_CHANNEL_4, 1, 150);
-//
-//  HAL_Delay(2000);
-//
-//  motor_set(TIM_CHANNEL_3, 0, 0);
-////  motor_set(TIM_CHANNEL_4, 0, 0);
-//
-//  HAL_Delay(1000);
-//
-//  motor_set(TIM_CHANNEL_3, 1, 150);
-////  motor_set(TIM_CHANNEL_4, 1, 150);
-//
-//  HAL_Delay(2000);
-//
-//  motor_set(TIM_CHANNEL_3, 0, 0);
-////  motor_set(TIM_CHANNEL_4, 0, 0);
-//
-//  HAL_Delay(1000);
 
   last_can_health_tick = HAL_GetTick();
   last_sensors_tick = HAL_GetTick();
-  last_motors_tick = HAL_GetTick();
-  i2c_seq_sync();
-  steer_init(); // steering angle filter: starts with the first AS5600 reading of the loop
 
-  // frames that arrived during the ~2.5 s of boot delays are stale: drop them, motors stay 0
-  // until the first MOTORS frame received from here on
+  // drop commands that arrived during the delays
   CAN_FlushRx();
 
-  // watchdog last: the boot delays above (~2.5 s) would trip it. Fed once per loop pass.
-  iwdg_reset_seen = (RCC->CSR & RCC_CSR_IWDGRSTF) != 0;
-  RCC->CSR |= RCC_CSR_RMVF;
+  // watchdog, keep this last
   iwdg_start();
-
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-    while (1)
-    {
+  while (1)
+  {
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-      iwdg_feed();      // only here: a stuck loop resets the board (motors off after reset)
+    iwdg_feed();
 
-      i2c_poll();
-      steer_poll(); // filter predict + quad update, once per ms
-      uart_dbg_poll();
+    i2c_poll();
 
-      CAN_FaultInjectPoll(); // test option, empty unless CAN_FAULT_INJECT is 1
-
-      // MCP2515 health: one SPI read every CAN_HEALTH_PERIOD_MS. A reset / wrong mode / bus-off /
-      // dead SPI / un-ACKed TX -> fast re-init (~1-2 ms). The motors keep their last command: the
-      // COMMAND_TIMEOUT_MS check below still stops them if no new MOTORS frame arrives. While the
-      // chip doesn't answer at all (or the boot-time init failed), retry every CAN_RECOVER_RETRY_MS.
-      {
-    	  uint32_t now = HAL_GetTick();
-    	  uint32_t period = CAN_checker ? CAN_HEALTH_PERIOD_MS : CAN_RECOVER_RETRY_MS;
-    	  if (now - last_can_health_tick >= period){
-    		  last_can_health_tick = now;
-    		  if (!CAN_checker || CANSPI_HealthCheck() != CANSPI_HEALTH_OK){
-    			  CAN_checker = CANSPI_Recover();
-    			  can_init_attempts++;
-    			  if (CAN_checker){
-    				  last_can_recover_tick = HAL_GetTick();
-    				  can_recovered_once = true;
-    			  }
-    		  }
-    	  }
+    // check the CAN chip, restart it if it failed
+    uint32_t period = CAN_checker ? CAN_HEALTH_PERIOD_MS : CAN_RECOVER_RETRY_MS;
+    if (HAL_GetTick() - last_can_health_tick >= period){
+      last_can_health_tick = HAL_GetTick();
+      if (!CAN_checker || CANSPI_HealthCheck() != CANSPI_HEALTH_OK){
+        CAN_checker = CANSPI_Recover();
+        if (CAN_checker){
+          last_can_recover_tick = HAL_GetTick();
+          can_recovered_once = true;
+        }
       }
-
-      // command timeout: one MOTORS frame carries both motors, so one timer stops both
-      if (HAL_GetTick() - last_motors_tick >= COMMAND_TIMEOUT_MS){
-    	  motors_stop();
-    	  motors_timed_out = true; // reported in heartbeat_reply state bit5
-      }
-
-  	  if (HAL_GetTick() - last_sensors_tick >= BOARD_PERIOD_MS){
-  		  last_sensors_tick += BOARD_PERIOD_MS;
-  		  if (HAL_GetTick() - last_sensors_tick >= BOARD_PERIOD_MS) last_sensors_tick = HAL_GetTick(); // resync if we fell behind
-  		  CAN_Send_Sensors(); // currents + drive velocity + steering angle -> TXB0 mailbox
-  	  }
-  	  heartbeat_led_poll(); // PC13 (CAN_DEBUG): one ~200 ms blink per heartbeat reply
-
-  	  limit_poll();
-  	  steer_soft_limit_poll(); // +-STEER_SOFT_LIMIT_DEG from the calibrated front
-
-  	  HAL_GPIO_WritePin(I2C_debug_GPIO_Port, I2C_debug_Pin, i2c_sensors_ok() ? GPIO_PIN_SET : GPIO_PIN_RESET); // I2C_debug: high = BNO055 up + AS5600 answering (magnet bit not checked)
-  	  // SPI_debug: high = MCP2515 passed its last health check (refreshed every CAN_HEALTH_PERIOD_MS);
-  	  // dark while it is down, and for CAN_LED_RECOVER_OFF_MS after each recovery (a visible blink)
-  	  {
-  		  bool led_on = CAN_checker &&
-  				  (!can_recovered_once || HAL_GetTick() - last_can_recover_tick >= CAN_LED_RECOVER_OFF_MS);
-  		  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_14, led_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
-  	  }
-
-  	  CAN_ProcessRx();
-  	  CANSPI_TxService(); // heartbeat / sensor-check / limit-switch frames -> TXB1/TXB2
-
-  	  delay_us(100);
     }
+
+    // no motor command for too long: stop
+    if (HAL_GetTick() - last_motors_tick >= COMMAND_TIMEOUT_MS){
+      motors_stop();
+      motors_timed_out = true;
+    }
+
+    // send sensor data every 10 ms
+    if (HAL_GetTick() - last_sensors_tick >= BOARD_PERIOD_MS){
+      last_sensors_tick += BOARD_PERIOD_MS;
+      if (HAL_GetTick() - last_sensors_tick >= BOARD_PERIOD_MS) last_sensors_tick = HAL_GetTick();
+      CAN_Send_Msgs(); // steering and drive frames
+    }
+
+    heartbeat_led_poll();
+
+    // I2C LED: on = sensors ok
+    HAL_GPIO_WritePin(I2C_debug_GPIO_Port, I2C_debug_Pin, i2c_sensors_ok() ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+    // SPI LED: on = CAN chip ok, off briefly after a restart
+    bool led_on = CAN_checker &&
+        (!can_recovered_once || HAL_GetTick() - last_can_recover_tick >= CAN_LED_RECOVER_OFF_MS);
+    HAL_GPIO_WritePin(SPI_debug_GPIO_Port, SPI_debug_Pin, led_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+    CAN_ProcessRx();
+    CANSPI_TxService();
+
+    delay_us(100);
+  }
   /* USER CODE END 3 */
 }
 
@@ -409,8 +366,9 @@ static void MX_I2C1_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN I2C1_Init 2 */
-  i2c_apply_filters(); // analog + digital noise filters (FLTR); re-applied after every bus recovery
-
+  // noise filters
+  HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE);
+  HAL_I2CEx_ConfigDigitalFilter(&hi2c1, I2C_DIGITAL_FILTER);
   /* USER CODE END I2C1_Init 2 */
 
 }
@@ -654,10 +612,8 @@ static void MX_TIM5_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM5_Init 2 */
-  // CCR preload off: a compare write (e.g. the limit-switch stop in the EXTI) takes effect at once,
-  // not at the end of the current PWM period
+  // PWM changes apply immediately
   htim5.Instance->CCMR2 &= ~(TIM_CCMR2_OC3PE | TIM_CCMR2_OC4PE);
-
   /* USER CODE END TIM5_Init 2 */
   HAL_TIM_MspPostInit(&htim5);
 
@@ -793,6 +749,7 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
 /* USER CODE END 4 */
 
 /**
@@ -804,7 +761,7 @@ void Error_Handler(void)
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
-  motors_hard_off(); // the IWDG (if already started) then resets the board
+  motors_hard_off();
   while (1)
   {
   }
